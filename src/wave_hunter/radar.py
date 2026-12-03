@@ -1,11 +1,12 @@
-﻿#!/usr/bin/env python3
-"""Wave Hunter — Zoomable Multi-Layer Radar (BioRadar + Category Layers + HUD Camera + Target Isolation)."""
+#!/usr/bin/env python3
+"""Wave Hunter v1.1 — Zoomable Multi-Layer Radar (BioRadar + FLAGGED + Category Layers + HUD Cam + Self-Ignore)."""
 import collections, hashlib, math, shutil, subprocess, threading, time
 import numpy as np
 from evdev import ecodes
 
 from signatures import (
-    RADAR_LAYERS, CATEGORY_COLORS, is_ble_human_signature, matches_radar_layer,
+    RADAR_LAYERS, CATEGORY_COLORS, is_ble_human_signature,
+    matches_radar_layer, get_tip, proximity_band,
 )
 from scanners import run_cmd, get_default_net
 from core import (
@@ -39,7 +40,7 @@ class BioAnchor:
         self.last_seen = time.monotonic()
 
     def suppress_false_positive(self):
-        self.noise_mult = min(4.0, self.noise_mult * 1.65)
+        self.noise_mult = min(5.0, self.noise_mult * 2.0)
         self.confirmed = False
         self.streak = 0
         self.active_since = None
@@ -117,11 +118,11 @@ class BioAnchor:
             self.hr_bpm = int(round(hf[hi] * 60.0)) if self.hr_snr >= 2.5 else None
 
 class WaveRadar:
-    """Unified Radar supporting BioRadar + RF Category Layers, Zoom (m/ft), HUD Camera & Target Isolation."""
+    """Unified Radar: BioRadar, FLAGGED-only, Category Layers, Zoom (m/ft), HUD Cam & Isolation."""
     def __init__(self, app):
         self.app = app
         self.view = 0               # 0=M314, 1=TOP, 2=HUD (with K camera toggle)
-        self.layer_idx = 0          # Index into RADAR_LAYERS (0=BIO, 1=ALL, 2=ALERTS, 3=ALPR, ...)
+        self.layer_idx = 0          # Index into RADAR_LAYERS
         self.zoom_idx = 3           # Default 15m / 50ft
         self.hud_cam = False
         self.cal_mode = False
@@ -131,8 +132,12 @@ class WaveRadar:
         self.show_panel = True
         self.show_profile = False
         self.focus_id = None
-        self.ignored_ids = set()
         self.selected_id = None
+
+        if not hasattr(self.app, "rf_bearings"):
+            self.app.rf_bearings = {}
+        if not hasattr(self.app, "ignored_bio"):
+            self.app.ignored_bio = set()
 
         self.cam = CameraStream()
         self.gps = GPSReader(app.hw.caps.get("gps_dev", ""))
@@ -141,8 +146,7 @@ class WaveRadar:
         self.running = False
         self.wake = threading.Event()
         self._lock = threading.RLock()
-        self.trackers = {}          # key -> BioAnchor (for BIO mode)
-        self._rf_bearings = {}      # mac -> peak-RSSI bearing + GPS centroid (for RF category layers)
+        self.trackers = {}
         self.contacts = []
         self.samples = collections.deque(maxlen=128)
         self.status = "CALIBRATING"
@@ -180,6 +184,7 @@ class WaveRadar:
         self.running = True; self.wake.clear()
         if self.app.hw.caps.get("gps"):
             self.gps.start(self.app.hw.caps.get("gps_dev", ""))
+            self.app.store.gps_provider = lambda: (self.gps.fix, self.gps.lat, self.gps.lon)
         if getattr(self.app, "scan_mgr", None):
             self.app.scan_mgr.on_radiotap_cb = self._on_radiotap
         self._sync_cam()
@@ -204,7 +209,6 @@ class WaveRadar:
         return "SIG-" + hashlib.md5(key.encode("utf-8", errors="ignore")).hexdigest()[:4].upper()
 
     def _on_radiotap(self, freq, dbm, mac, ssid):
-        """Fed directly by shared ScanManager monitor thread (zero socket contention)."""
         if not self.running: return
         now = time.monotonic()
         hdg = self.app.compass.heading
@@ -226,7 +230,8 @@ class WaveRadar:
 
     def _visible_contacts(self):
         hdg = self.app.compass.heading
-        vis = [c for c in self.contacts if c["id"] not in self.ignored_ids]
+        ign_bio = getattr(self.app, "ignored_bio", set())
+        vis = [c for c in self.contacts if c["id"] not in ign_bio]
         if getattr(self.app, "isolated", False):
             tkeys = self._target_keys()
             if tkeys:
@@ -256,10 +261,11 @@ class WaveRadar:
         return pct, label
 
     def _build_rf_contacts(self, hdg, pitch, layer, tkeys, isolated):
-        """Convert DeviceStore RF signals (or locked targets) into spatial radar contacts."""
         now = time.monotonic()
-        devs = self.app.store.snapshot(max_age=30.0)
+        max_age = 120.0 if (layer == "FLAGGED" or isolated) else 35.0
+        devs = self.app.store.snapshot(max_age=max_age)
         contacts = []
+        rf_b = self.app.rf_bearings
         for d in devs:
             if d.get("ignored") or now < d.get("snooze_until", 0.0):
                 continue
@@ -268,17 +274,16 @@ class WaveRadar:
             if isolated and tkeys:
                 if not is_tgt: continue
             else:
-                if not matches_radar_layer(d, layer): continue
+                if not matches_radar_layer(d, layer, self.app.flagged): continue
 
             dbm = d.get("dbm")
             if dbm is None: continue
 
-            # Track directional peak-RSSI bearing & outdoor GPS centroid per MAC
-            st = self._rf_bearings.get(mac)
+            st = rf_b.get(mac)
             if st is None:
                 init_b = (hdg + ((hash(mac) % 90) - 45)) % 360.0
                 st = {"bearing": init_b, "peak_dbm": dbm, "last_dbm": dbm, "gps_pts": collections.deque(maxlen=24), "gps_est": None}
-                self._rf_bearings[mac] = st
+                rf_b[mac] = st
             else:
                 if dbm >= st["peak_dbm"] - 1 and not self.app.compass.is_moving:
                     st["peak_dbm"] = max(st["peak_dbm"], dbm)
@@ -310,20 +315,22 @@ class WaveRadar:
             cat = d.get("category") or d.get("cls") or d.get("type", "RF")
             conf = d.get("confidence", "")
             ev = d.get("evidence") or []
+            is_flg = mac in self.app.flagged
             contacts.append({
                 "id": mac, "sig": cat[:6], "name": (d.get("ssid") or mac)[:16], "mac": mac,
-                "kind": "RF", "category": cat, "color": d.get("acol") or CATEGORY_COLORS.get(cat, C_CYAN),
+                "kind": "RF", "category": cat, "flagged": is_flg,
+                "color": C_RED if (layer == "FLAGGED" or is_tgt) else (d.get("acol") or CATEGORY_COLORS.get(cat, C_CYAN)),
                 "dist": est_d, "bearing": brg, "elev_m": elev, "dbm": dbm,
                 "freq": d.get("freq", 2412.0), "band": d.get("band", "2.4"), "chan": d.get("chan", 0),
                 "type": d.get("type", "WIFI"), "vendor": d.get("vendor", ""), "ip": d.get("ip", ""),
-                "conf": conf, "evidence": ev, "gps_tri": gps_tri,
+                "conf": conf, "conf_pct": d.get("conf_pct", 0), "evidence": ev, "gps_tri": gps_tri,
                 "score": 0.0, "disp_db": 0.0, "bt_devs": [], "bt_conf": d.get("type") == "BLE",
                 "cam_conf": False, "breath": None, "hr": None, "links": 1,
-                "bio_pct": 95 if conf == "HIGH" else (70 if conf == "MED" else 45),
+                "bio_pct": d.get("conf_pct") or (95 if conf == "HIGH" else (70 if conf == "MED" else 45)),
                 "bio_lbl": f"{cat} {conf}".strip(), "moving": False,
             })
 
-        contacts.sort(key=lambda c: (0 if c["mac"] in tkeys else 1, c["dist"]))
+        contacts.sort(key=lambda c: (0 if c["mac"] in tkeys else 1, 0 if c["flagged"] else 1, c["dist"]))
         return contacts[:18]
 
     def _loop(self):
@@ -353,7 +360,6 @@ class WaveRadar:
                 isolated = getattr(self.app, "isolated", False)
                 tkeys = self._target_keys()
 
-                # Refresh connected link SSID/BSSID metadata every 8s
                 if now - last_meta >= 8.0:
                     last_meta = now
                     def_if = get_default_net()[0]
@@ -363,7 +369,6 @@ class WaveRadar:
                         lk = get_link_info(ifn)
                         if lk: ap_meta[ifn] = (tag, lk["bssid"] or ifn, lk["ssid"][:8])
 
-                # Zero-fork /proc/net/wireless RSSI polling for BIO anchors
                 wr = read_wireless_rssi()
                 with self._lock:
                     for ifn, (tag, bssid, ssid) in list(ap_meta.items()):
@@ -381,14 +386,14 @@ class WaveRadar:
                     if self.trackers:
                         self.cal_pct = min(100, int(max(14 if t.base_mean is not None else len(t.cal_vals) for t in self.trackers.values()) / 14.0 * 100))
 
-                # Build contacts: either RF Category Layer (or isolated RF target) OR BioRadar
                 if layer != "BIO" or (isolated and tkeys):
                     rf_contacts = self._build_rf_contacts(hdg, pitch, layer, tkeys, isolated)
                     if layer != "BIO" or rf_contacts:
                         self.contacts = rf_contacts
                         vis = self._visible_contacts()
                         self.status = (f"ISO LOCK ({len(vis)})" if (isolated and tkeys) else
-                                       f"{layer}: {len(vis)} FOUND" if vis else f"{layer}: SCANNING")
+                                       f"{layer}: {len(vis)} FOUND" if vis else
+                                       ("0 FLAGGED (4=Flg)" if layer == "FLAGGED" else f"{layer}: SCANNING"))
                         if self.audio and vis and not self_moving:
                             cl = min(c["dist"] for c in vis)
                             if now - self.last_ping >= max(0.22, min(1.35, cl / 12.0)):
@@ -399,20 +404,19 @@ class WaveRadar:
                         self.wake.wait(0.045); self.wake.clear()
                         continue
 
-                # BIO Mode: Multi-window persistence + FFT vitals + post-detection BLE from live DeviceStore
                 with self._lock:
                     tr_list = list(self.trackers.values())
 
+                ign_bio = getattr(self.app, "ignored_bio", set())
                 confirmed = sorted(
-                    [t for t in tr_list if t.base_mean is not None and (t.confirmed if self.strict_bio else t.streak >= 3)],
+                    [t for t in tr_list if t.key not in ign_bio and t.base_mean is not None and (t.confirmed if self.strict_bio else t.streak >= 3)],
                     key=lambda t: (t.confirmed, t.streak, t.score), reverse=True,
                 )
 
-                # Post-detection BLE correlation directly from continuous passive DeviceStore (zero scan stall!)
                 ble_devs = []
                 if confirmed and self.ble_confirm:
                     for bd in self.app.store.snapshot(max_age=18.0):
-                        if bd.get("type") == "BLE" and is_ble_human_signature(bd) and bd.get("dbm") is not None:
+                        if bd.get("type") == "BLE" and not bd.get("ignored") and is_ble_human_signature(bd) and bd.get("dbm") is not None:
                             ble_devs.append({
                                 "name": (bd.get("ssid") or "BLE")[:14], "mac": bd["mac"],
                                 "dist": rssi_to_dist(bd["dbm"], tx_power=-52.0, n=2.5) or 5.0,
@@ -452,12 +456,15 @@ class WaveRadar:
                         matched_bt = [b for b in ble_devs if abs(b["dist"] - est_d) <= 3.8][:3]
                         bio_pct, bio_lbl = self._score_living(tr, bool(matched_bt), 1, cam_match)
                         if self.strict_bio and bio_pct < 38: continue
+                        bmac = tr.key[-17:].upper()
                         contacts.append({
-                            "id": tr.key, "sig": self._sig_id(tr.key), "name": tr.name, "mac": tr.key[-17:],
-                            "kind": "BIO", "category": "BIO", "color": C_GREEN if bio_pct >= 70 else C_AMBER,
+                            "id": tr.key, "sig": self._sig_id(tr.key), "name": tr.name, "mac": bmac,
+                            "kind": "BIO", "category": "BIO", "flagged": bmac in self.app.flagged,
+                            "color": C_GREEN if bio_pct >= 70 else C_AMBER,
                             "dist": est_d, "bearing": brg, "elev_m": elev, "dbm": int(tr.last_dbm),
                             "freq": 2412.0, "band": "2.4", "chan": 0, "type": "WIFI", "vendor": "BioTarget", "ip": "",
-                            "conf": "HIGH" if bio_pct >= 70 else "MED", "evidence": [f"Z:{tr.score:.1f}", f"DSP:{tr.disp_db:.1f}dB"],
+                            "conf": "HIGH" if bio_pct >= 70 else "MED", "conf_pct": bio_pct,
+                            "evidence": [f"Z:{tr.score:.1f}", f"DSP:{tr.disp_db:.1f}dB"],
                             "score": tr.score, "disp_db": round(tr.disp_db, 1), "moving": tr.score >= 3.5,
                             "bt_devs": matched_bt, "bt_conf": bool(matched_bt),
                             "cam_conf": cam_match, "gps_tri": gps_tri,
@@ -532,7 +539,6 @@ class WaveRadar:
             d.text((ox - 24, 22), aim, fill=acol, font=F_XS_B)
             if full: d.text((W - 84, 22), f"{fmt_dist(sel['dist'], self.app.use_feet)} {sel['sig']}", fill=C_AMBER, font=F_XS_B)
 
-        # Vertical elevation bar on left edge
         ex, ey1, ey2 = 8, 42, 138; ymid = (ey1 + ey2) // 2
         d.line((ex, ey1, ex, ey2), fill=C_ALIEN_GRID, width=2); d.line((ex-3, ymid, ex+3, ymid), fill=C_MUTED)
         if sel:
@@ -552,7 +558,8 @@ class WaveRadar:
             else:
                 d.ellipse((px-8,py-8,px+8,py+8), outline=(36,160,150), width=1)
                 d.ellipse((px-4,py-4,px+4,py+4), fill=col)
-            if c["bt_conf"]: d.ellipse((px-10,py-10,px+10,py+10), outline=C_AMBER, width=1)
+            if c.get("flagged"): d.ellipse((px-9,py-9,px+9,py+9), outline=C_RED, width=1)
+            elif c["bt_conf"]: d.ellipse((px-10,py-10,px+10,py+10), outline=C_AMBER, width=1)
             if sel and c["id"] == sel["id"]: d.rectangle((px-11,py-11,px+11,py+11), outline=C_AMBER, width=2)
 
         if self.show_panel:
@@ -560,7 +567,8 @@ class WaveRadar:
             d.rounded_rectangle((rx, 23, W-4, 148), radius=5, fill=(6,22,26), outline=C_ALIEN_GRID, width=1)
             cl = sel["dist"] if sel else None
             d_col = C_RED if (cl is not None and cl < 3.0) else (C_AMBER if cl is not None else C_ALIEN_GRID)
-            d.text((rx+5, 26), (sel["name"][:13] if sel else f"LAY:{self.layer_code}"), fill=C_CYAN if sel else C_MUTED, font=F_XS_B)
+            flg_m = "*" if (sel and sel.get("flagged")) else ""
+            d.text((rx+5, 26), (f"{flg_m}{sel['name'][:12]}" if sel else f"LAY:{self.layer_code}"), fill=C_RED if flg_m else (C_CYAN if sel else C_MUTED), font=F_XS_B)
             d.text((rx+5, 37), fmt_dist(cl, self.app.use_feet) if cl is not None else ("--ft" if self.app.use_feet else "--.-m"), fill=d_col, font=F_XL_B)
             if sel:
                 d.text((rx+5, 59), f"{sel['sig']} {sel['dbm']}dB" if sel["kind"]=="RF" else f"BIO:{sel['bio_pct']}% {sel['bio_lbl'][:6]}", fill=self._blip_color(sel), font=F_XS_B)
@@ -578,7 +586,7 @@ class WaveRadar:
                 d.text((rx+5, 102), f"BR:{(sel['breath'] if sel else None) or '--'} BPM", fill=C_GREEN, font=F_XS_B)
                 d.text((rx+5, 114), f"HR:{(sel['hr'] if sel else None) or '--'} EST", fill=C_PINK if (sel and sel['hr']) else C_MUTED, font=F_XS)
             iso_s = "ISO" if getattr(self.app, "isolated", False) else ("FOC" if self.focus_id else "WIDE")
-            d.text((rx+5, 130), f"{iso_s} {'FT' if self.app.use_feet else 'M'} W/N:Zm", fill=C_CYAN, font=F_XS_B)
+            d.text((rx+5, 130), f"{iso_s} 9:Ign W/N", fill=C_CYAN, font=F_XS_B)
 
     def _draw_top(self, d, vis, sel):
         full = not self.show_panel
@@ -695,7 +703,7 @@ class WaveRadar:
             if sel:
                 d.text((6, 141), f"{sel['name'][:14]} {sel['sig']} {fmt_dist(sel['dist'], self.app.use_feet)} {sel['dbm']}dB", fill=C_GREEN, font=F_XS_B)
             else:
-                d.text((6, 141), f"{self.status} (K=Cam  4=Layer  W/N=Zoom)", fill=C_MUTED, font=F_XS)
+                d.text((6, 141), f"{self.status} (K=Cam  2=Layer  W/N=Zoom)", fill=C_MUTED, font=F_XS)
 
     def render(self, img, d):
         vw = ["M314","TOP","HUD+CAM" if self.hud_cam else "HUD"][self.view]
@@ -731,40 +739,45 @@ class WaveRadar:
             return
 
         if self.show_profile and sel:
-            self.app.draw_header(d, f"TARGET: {sel['name'][:14]}", pill=(sel["sig"], self._blip_color(sel)))
-            d.rounded_rectangle((8,23,W-8,H-21), radius=7, fill=C_BAR, outline=C_ALIEN_HI, width=2)
-            d.text((14,28), f"{sel['bio_lbl']}  ({fmt_dist(sel['dist'], self.app.use_feet)}  {sel['dbm']}dBm)", fill=C_GREEN, font=F_SM_B)
-            d.text((14,43), f"MAC:{sel['mac']}  VEND:{sel['vendor'][:12]}", fill=C_CYAN, font=F_XS_B)
-            ev_str = ", ".join(sel["evidence"][:3]) or "Signal tracking"
-            d.text((14,57), f"EVIDENCE: {ev_str[:36]}", fill=C_AMBER, font=F_XS_B)
+            pband, prng, pcol = proximity_band(sel["dist"], self.app.use_feet)
+            self.app.draw_header(d, f"DETAIL: {sel['name'][:14]}", pill=(f"{sel['sig']} {sel['bio_pct']}%", self._blip_color(sel)))
+            d.rounded_rectangle((8,22,W-8,H-20), radius=7, fill=C_BAR, outline=C_ALIEN_HI, width=2)
+            d.text((14,27), f"{pband} ({prng})  {sel['dbm']}dBm", fill=pcol, font=F_SM_B)
+            d.text((14,41), f"MAC:{sel['mac']}  {sel['vendor'][:12]}", fill=C_CYAN, font=F_XS_B)
+            ev_str = ", ".join(sel["evidence"][:3]) or "Active RF tracking"
+            d.text((14,55), f"EVIDENCE: {ev_str[:38]}", fill=C_AMBER, font=F_XS_B)
             if sel["kind"] == "BIO":
-                d.text((14,72), f"BR:{sel['breath'] or '--'} BPM  HR:{sel['hr'] or '--'} EST  BT:{len(sel['bt_devs'])}", fill=C_TEXT, font=F_XS_B)
-                for i, b in enumerate(sel["bt_devs"][:3]):
-                    d.text((14,86+i*14), f"- {b['name'][:12]:<12} {b['mac']} ({fmt_dist(b['dist'], self.app.use_feet)})", fill=C_MUTED, font=F_MONO)
+                d.text((14,69), f"BR:{sel['breath'] or '--'} BPM  HR:{sel['hr'] or '--'} EST  BT:{len(sel['bt_devs'])}", fill=C_TEXT, font=F_XS_B)
+                for i, b in enumerate(sel["bt_devs"][:2]):
+                    d.text((14,83+i*13), f"- {b['name'][:12]:<12} {b['mac']} ({fmt_dist(b['dist'], self.app.use_feet)})", fill=C_MUTED, font=F_MONO)
             else:
-                d.text((14,74), f"RADIO: {sel['type']} {sel['band']} Ch:{sel['chan']} ({int(sel['freq'])}MHz)", fill=C_TEXT, font=F_MONO)
-                d.text((14,90), f"IP: {sel['ip'] or 'Not in ARP'}  GPS:{'3D' if sel['gps_tri'] else 'IMU'}", fill=C_MUTED, font=F_MONO)
-            self.app.draw_footer(d, [("6","IsoLock"),("J","Hunt"),("5","Pin"),("9","Hide"),("I","Close")])
+                d.text((14,70), f"RADIO: {sel['type']} {sel['band']} Ch:{sel['chan']} ({int(sel['freq'])}MHz)", fill=C_TEXT, font=F_MONO)
+                d.text((14,84), f"IP: {sel['ip'] or 'Not in ARP'}  GPS:{'3D' if sel['gps_tri'] else 'IMU'}", fill=C_MUTED, font=F_MONO)
+            # SnitchZero-style practical tip strip
+            tip = get_tip(sel.get("category"))
+            d.rounded_rectangle((12,114,W-12,144), radius=4, fill=(14,22,30), outline=C_BORDER)
+            d.text((16,117), f"TIP: {tip[:44]}", fill=C_AMBER, font=F_XS_B)
+            if len(tip) > 44: d.text((16,129), tip[44:90], fill=C_MUTED, font=F_XS)
+            self.app.draw_footer(d, [("4","Flg"),("5","Pin"),("6","Iso"),("9","Ign"),("J","Hnt"),("I","Cls")])
             return
 
         if self.view == 2:
             self._draw_hud(img, d, vis, sel)
             self.app.draw_header(d, f"WAVE RADAR [{vw}]", pill=(pill_txt, pill_col))
-            self.app.draw_footer(d, [("3","Vw"),("4","Lay"),("K","Cam"),("6","Iso"),("W/N","Zm"),("U","m/ft"),("J","Hnt")])
+            self.app.draw_footer(d, [("2","Lay"),("3","Vw"),("4","Flg"),("5","Pin"),("6","Iso"),("K","Cam"),("9","Ign")])
         else:
             self.app.draw_header(d, f"WAVE RADAR [{vw}]", pill=(pill_txt, pill_col))
             if self.view == 0: self._draw_aliens(d, vis, sel)
             else: self._draw_top(d, vis, sel)
-            self.app.draw_footer(d, [("3","Vw"),("4","Lay"),("6","Iso"),("W/N","Zm"),("U","m/ft"),("R","Cal"),("J","Hnt")])
+            self.app.draw_footer(d, [("2","Lay"),("3","Vw"),("4","Flg"),("5","Pin"),("6","Iso"),("9","Ign"),("J","Hnt")])
 
-    def _lock_contact(self, sel):
-        if not sel: return
-        self.app.toggle_target({
-            "type": sel.get("type", "WIFI"), "mac": sel["mac"], "name": sel["name"],
+    def _contact_to_dev(self, sel):
+        return {
+            "type": sel.get("type", "WIFI"), "mac": sel["mac"], "ssid": sel["name"], "name": sel["name"],
             "ip": sel.get("ip", ""), "freq": sel.get("freq", 2412.0), "band": sel.get("band", "2.4"),
             "chan": sel.get("chan", 0), "sec": sel.get("kind", "RF"), "vendor": sel.get("vendor", ""),
-            "cls": sel["sig"], "dbm": sel.get("dbm", -65),
-        })
+            "cls": sel["sig"], "dbm": sel.get("dbm", -65), "evidence": sel.get("evidence", []),
+        }
 
     def handle_key(self, code, val):
         up, down = code in (ecodes.KEY_UP, ecodes.KEY_F), code in (ecodes.KEY_DOWN, ecodes.KEY_X)
@@ -815,34 +828,39 @@ class WaveRadar:
             self.app.notify(f"Radar Range: {fmt_range_label(self.zoom_idx, self.app.use_feet)}")
         elif val == 1 and code == ecodes.KEY_U:
             self.app.toggle_units()
+        elif val == 1 and code in (ecodes.KEY_2, ecodes.KEY_L):
+            self.layer_idx = (self.layer_idx + 1) % len(RADAR_LAYERS)
+            self.selected_id = None; self.wake.set()
+            self.app.notify(f"Layer: {self.layer_name}")
         elif val == 1 and code in (ecodes.KEY_3, ecodes.KEY_V):
             self.view = (self.view + 1) % 3
             self._sync_cam()
             self.app.notify(f"View: {['M314','TOP','HUD'][self.view]}")
-        elif val == 1 and code in (ecodes.KEY_4, ecodes.KEY_L):
-            self.layer_idx = (self.layer_idx + 1) % len(RADAR_LAYERS)
-            self.selected_id = None; self.wake.set()
-            self.app.notify(f"Layer: {self.layer_name}")
+        elif val == 1 and code == ecodes.KEY_4:
+            if sel: self.app.toggle_flag(self._contact_to_dev(sel))
+            else: self.app.notify("Select a blip to flag")
         elif val == 1 and code in (ecodes.KEY_5, ecodes.KEY_P) and sel:
             self.app.save_profile({
                 "id": sel["sig"], "name": sel["name"], "mac": sel["mac"], "source": f"Radar/{self.layer_code}",
                 "dist": sel["dist"], "disp_db": sel["disp_db"], "breath": sel["breath"], "hr": sel["hr"],
                 "bt_devs": sel["bt_devs"], "type": sel.get("type", "WIFI"), "freq": sel.get("freq", 2412.0),
                 "band": sel.get("band", "2.4"), "chan": sel.get("chan", 0), "vendor": sel.get("vendor", ""),
-                "evidence": sel.get("evidence", []),
+                "category": sel.get("category", "RF"), "evidence": sel.get("evidence", []),
             })
         elif (val == 1 and code == ecodes.KEY_6) or ok:
             if getattr(self.app, "isolated", False) and val == 1 and code == ecodes.KEY_6:
                 self.app.isolated = False
+                self.app.sync_scan_targets()
                 self.app.notify("Wide Net Restored")
             elif sel:
-                self._lock_contact(sel)
+                self.app.toggle_target(self._contact_to_dev(sel))
             elif getattr(self.app, "global_targets", None):
                 self.app.isolated = not self.app.isolated
+                self.app.sync_scan_targets()
                 self.app.notify("TARGET ISOLATED" if self.app.isolated else "WIDE NET")
         elif val == 1 and code == ecodes.KEY_J:
             if sel and not getattr(self.app, "global_targets", None):
-                self._lock_contact(sel)
+                self.app.toggle_target(self._contact_to_dev(sel))
             self.app.jump_to_hunt()
         elif val == 1 and code == ecodes.KEY_K:
             self.hud_cam = not self.hud_cam
@@ -864,22 +882,31 @@ class WaveRadar:
             self.focus_id = None if self.focus_id == sel["id"] else sel["id"]
             self.app.notify("Focus: " + sel["sig"] if self.focus_id else "Focus OFF")
         elif val == 1 and code == ecodes.KEY_9 and sel:
-            self.ignored_ids.add(sel["id"])
             if sel["kind"] == "BIO":
+                self.app.ignored_bio.add(sel["id"])
                 with self._lock:
                     tr = self.trackers.get(sel["id"])
                     if tr: tr.suppress_false_positive()
+                if hasattr(self.app, "save_cfg"): self.app.save_cfg()
+                self.app.notify(f"Ignored Bio {sel['sig']} (0=Rst)")
             else:
-                self.app.store.set_ignored(sel["mac"], True)
+                if hasattr(self.app, "ignore_signal"):
+                    self.app.ignore_signal(sel["mac"], sel["name"])
+                else:
+                    self.app.store.set_ignored(sel["mac"], True)
+                    self.app.notify(f"Ignored {sel['name'][:12]} (0=Rst)")
             if self.focus_id == sel["id"]: self.focus_id = None
             self.show_profile = False
-            self.app.notify(f"Hidden {sel['sig']} (0=Restore)")
         elif val == 1 and code == ecodes.KEY_0:
-            self.ignored_ids.clear(); self.focus_id = None
-            self.app.store.clear_ignored()
+            self.focus_id = None
+            self.app.ignored_bio.clear()
             with self._lock:
                 for tr in self.trackers.values(): tr.noise_mult = 1.0
-            self.app.notify("Restored all targets")
+            if hasattr(self.app, "restore_ignored"):
+                self.app.restore_ignored()
+            else:
+                self.app.store.clear_ignored()
+                self.app.notify("Restored all targets")
         elif val == 1 and code == ecodes.KEY_B:
             self.ble_confirm = not self.ble_confirm; self.app.notify("Post-Detect BT ON" if self.ble_confirm else "BT Confirm OFF")
         elif val == 1 and code == ecodes.KEY_G:
@@ -888,11 +915,12 @@ class WaveRadar:
             self.strict_bio = not self.strict_bio; self.app.notify("Bio Filter STRICT" if self.strict_bio else "Bio Filter LOOSE")
         elif val == 1 and code == ecodes.KEY_I and sel:
             self.show_profile = not self.show_profile
+        elif val == 1 and code == ecodes.KEY_T:
+            self._open_router_picker()
         elif code == ecodes.KEY_Q: self.app.compass.nudge(d_hdg=-10.0)
         elif code == ecodes.KEY_E: self.app.compass.nudge(d_hdg=10.0)
         elif code == ecodes.KEY_A: self.app.compass.nudge(d_pitch=6.0)
         elif code == ecodes.KEY_D: self.app.compass.nudge(d_pitch=-6.0)
-        elif val == 1 and code == ecodes.KEY_2: self._open_router_picker()
 
     def _open_router_picker(self):
         self.router_profiles = []

@@ -1,21 +1,23 @@
-﻿#!/usr/bin/env python3
-"""Wave Hunter — Unified Spectrogram (7), Evidence Device List (8) & Signal Strength Hunt (9)."""
-import collections, re, time
+#!/usr/bin/env python3
+"""Wave Hunter v1.1 — Spectrogram (7), Sort/Search Devices (8) & Warmer/Colder + SnitchZero Gyro-Sweep Hunt (9)."""
+import collections, math, re, time
 import numpy as np
 from PIL import Image
 from evdev import ecodes
 
-from signatures import CATEGORY_COLORS, CONF_RANK, oui_lookup
+from signatures import (
+    CATEGORY_COLORS, CONF_RANK, oui_lookup, get_tip, proximity_band,
+)
 from scanners import (
-    CH_24, CH_5, CH_6, run_cmd, freq_to_band_chan, get_wifi_ifaces,
-    get_iface_mode, scan_wifi_managed, do_lan_scan, probe_device_ports,
+    CH_24, CH_5, CH_6, run_cmd, get_wifi_ifaces, get_iface_mode,
+    scan_wifi_managed, do_lan_scan, probe_device_ports,
 )
 from core import (
     W, H, RESAMPLE_NEAREST, THERMAL_LUT,
     C_BG, C_BAR, C_CARD, C_CARD_SEL, C_BORDER, C_CYAN, C_GREEN, C_AMBER, C_RED,
-    C_PURPLE, C_PINK, C_BLUE, C_ORANGE, C_TEXT, C_MUTED,
+    C_PURPLE, C_PINK, C_BLUE, C_ORANGE, C_TEAL, C_TEXT, C_MUTED,
     F_XS, F_XS_B, F_SM, F_SM_B, F_MD, F_MD_B, F_LG_B, F_MONO,
-    rssi_to_dist, fmt_dist, play_tone,
+    rssi_to_dist, fmt_dist, angle_diff, deg_to_cardinal, play_tone,
 )
 
 KEY_CHARS = {
@@ -27,30 +29,50 @@ KEY_CHARS = {
     ecodes.KEY_Z:"z",ecodes.KEY_0:"0",ecodes.KEY_1:"1",ecodes.KEY_2:"2",ecodes.KEY_3:"3",
     ecodes.KEY_4:"4",ecodes.KEY_5:"5",ecodes.KEY_6:"6",ecodes.KEY_7:"7",ecodes.KEY_8:"8",
     ecodes.KEY_9:"9",ecodes.KEY_DOT:".",ecodes.KEY_MINUS:"-",ecodes.KEY_SEMICOLON:":",
+    ecodes.KEY_SPACE:" ",
 }
 
 SPAN_STEPS = [22.0, 45.0, 85.0, 200.0, 740.0, 1200.0]
 
 DEV_FILTERS = [
-    ("ALL",    "ALL"),
-    ("ALERTS", "ALERTS"),
-    ("ALPR",   "ALPR/AXON"),
-    ("GLASS",  "GLASS"),
-    ("CAM",    "CAMERAS"),
-    ("MIC",    "MICS"),
-    ("TRACK",  "TRACKERS"),
-    ("DRONE",  "DRONES"),
-    ("FLG",    "FLG/PIN"),
-    ("WIFI",   "WIFI"),
-    ("BLE",    "BLE"),
-    ("LAN",    "LAN"),
-    ("IOT",    "IOT"),
-    ("RF",     "SUBG/RF"),
+    ("ALL",     "ALL"),
+    ("FLAGGED", "FLAGGED"),
+    ("SAVED",   "SAVED"),
+    ("ALERTS",  "ALERTS"),
+    ("SKIM",    "SKIMMERS"),
+    ("TRACK",   "TRACKERS"),
+    ("GLASS",   "GLASS"),
+    ("ALPR",    "ALPR/AXON"),
+    ("CAM",     "CAMERAS"),
+    ("MIC",     "MICS"),
+    ("DRONE",   "DRONES"),
+    ("WIFI",    "WIFI"),
+    ("BLE",     "BLE"),
+    ("LAN",     "LAN"),
+    ("IOT",     "IOT"),
+    ("RF",      "SUBG/RF"),
+]
+
+SWEEP_TIPS = [
+    "Hold on chest, turn slowly in place.",
+    "Walk a few steps, pause, watch trend.",
+    "Body shields rear RF — face peak wedge.",
 ]
 
 def _safe_freq(val, default=2412.0):
     try: return float(val)
     except Exception: return default
+
+def _est_dist(dev_or_dbm, typ="WIFI"):
+    if isinstance(dev_or_dbm, dict):
+        dbm = dev_or_dbm.get("dbm")
+        typ = dev_or_dbm.get("type", "WIFI")
+    else:
+        dbm = dev_or_dbm
+    if dbm is None: return None
+    txp = -52.0 if typ == "BLE" else -45.0
+    n_exp = 2.5 if typ == "BLE" else 2.7
+    return rssi_to_dist(dbm, tx_power=txp, n=n_exp)
 
 class WaveSpectrum:
     WF_BINS = 160
@@ -69,6 +91,9 @@ class WaveSpectrum:
         self.cursor_bin = self.WF_BINS // 2
         self.cursor_sub = 0
 
+        if not hasattr(self.app, "rf_bearings"):
+            self.app.rf_bearings = {}
+
         self.running = False
         self.wf_bins = np.full(self.WF_BINS, -96.0, dtype=np.float32)
         self.wf_peak = np.full(self.WF_BINS, -96.0, dtype=np.float32)
@@ -79,13 +104,18 @@ class WaveSpectrum:
         self.frozen_devices = []
         self.paused = False
         self.dev_filter = 0
-        self.sort_mode = 0     # 0=RSSI, 1=NAME, 2=CAT, 3=CH, 4=FLAG, 5=CONF
+        self.sort_mode = 0     # 0=DIST/RSSI, 1=CATEGORY, 2=A-Z, 3=FLAG/STAR, 4=CONF%, 5=CHAN
         self.search_mode = False
         self.search_query = ""
         self.list_idx = 0
 
-        self.hunt_detail = False
-        self.hunt_history = collections.deque(maxlen=56)
+        # Hunt views: 0=Warmer/Colder Line + Distance Graph, 1=SnitchZero Gyro-Sweep Polar, 2=Evidence & Tips
+        self.hunt_view = 0
+        self.hunt_tips = True
+        self.hunt_history = collections.deque(maxlen=60)
+        self.dist_history = collections.deque(maxlen=60)
+        self.sweep_bins = {}   # 10-deg sector (0..35) -> smoothed peak dBm
+        self.sweep_peak_deg = None
         self.hunt_smooth = self.hunt_max = self.hunt_ref = None
         self.hunt_trend = "LOCK A TARGET (6)"
         self.hunt_audio = bool(app.cfg.get("geiger_default", False))
@@ -104,6 +134,14 @@ class WaveSpectrum:
     @property
     def target(self):
         return self.app.active_target()
+
+    def reset_hunt_state(self):
+        self.hunt_history.clear()
+        self.dist_history.clear()
+        self.sweep_bins.clear()
+        self.sweep_peak_deg = None
+        self.hunt_smooth = self.hunt_max = self.hunt_ref = None
+        self.hunt_trend = "SAMPLING..." if self.target else "LOCK A TARGET (6)"
 
     def start(self):
         srcs = self.sources()
@@ -185,20 +223,15 @@ class WaveSpectrum:
                 nlo, nhi, nlbl = ranges[cur_i + 1]
                 self.win_center = min(nhi, nlo + min(self.win_span * 0.4, (nhi - nlo) * 0.5))
                 if nlbl in ("2.4","5","6"): self.band = nlbl
-            else:
-                self.win_center = hi
+            else: self.win_center = hi
         elif nxt < lo:
             if cur_i - 1 >= 0:
                 plo, phi, plbl = ranges[cur_i - 1]
                 self.win_center = max(plo, phi - min(self.win_span * 0.4, (phi - plo) * 0.5))
                 if plbl in ("2.4","5","6"): self.band = plbl
-            else:
-                self.win_center = lo
-        else:
-            self.win_center = nxt
-        self.cursor_sub = 0
-        self._sync_scanner_hint()
-        self.reset_wf()
+            else: self.win_center = lo
+        else: self.win_center = nxt
+        self.cursor_sub = 0; self._sync_scanner_hint(); self.reset_wf()
 
     def reset_wf(self):
         self.wf_bins.fill(-96.0); self.wf_peak.fill(-96.0)
@@ -304,36 +337,56 @@ class WaveSpectrum:
 
         fcode = DEV_FILTERS[self.dev_filter % len(DEV_FILTERS)][0]
         q = self.search_query.lower().strip()
+        q_clean = re.sub(r"[:\- ]", "", q)
         out = []
         for d in src_list:
             if d.get("ignored") or now < d.get("snooze_until", 0.0): continue
             k = (d.get("mac") or d.get("ip","")).upper()
             cat = d.get("category") or d.get("cls") or ""
-            if fcode == "ALERTS" and not d.get("alert"): continue
+            if fcode == "FLAGGED" and k not in self.app.flagged: continue
+            elif fcode == "SAVED" and k not in self.app.pinned: continue
+            elif fcode == "ALERTS" and not d.get("alert"): continue
             elif fcode == "ALPR" and cat not in ("ALPR", "AXON"): continue
-            elif fcode in ("GLASS", "CAM", "MIC", "TRACK", "DRONE") and cat != fcode: continue
-            elif fcode == "FLG" and not (k in self.app.pinned or k in self.app.flagged): continue
+            elif fcode in ("SKIM", "TRACK", "GLASS", "CAM", "MIC", "DRONE") and cat != fcode: continue
             elif fcode == "WIFI" and d.get("type") != "WIFI": continue
             elif fcode == "BLE" and d.get("type") != "BLE": continue
             elif fcode == "LAN" and not (d.get("type") == "LAN" or d.get("ip")): continue
             elif fcode == "IOT" and not d.get("is_iot"): continue
             elif fcode == "RF" and d.get("type") not in ("SUBG", "LORA", "NFC"): continue
             if q:
-                blob = f"{d.get('ssid','')} {d.get('mac','')} {d.get('ip','')} {d.get('vendor','')} {cat} {' '.join(d.get('evidence') or [])}".lower()
-                if q not in blob: continue
+                prof = self.app.profiles.get(k, {})
+                notes = prof.get("notes", "")
+                blob = f"{d.get('ssid','')} {d.get('mac','')} {d.get('ip','')} {d.get('vendor','')} {cat} {notes} {' '.join(d.get('evidence') or [])}".lower()
+                mac_clean = re.sub(r"[:\- ]", "", (d.get("mac") or "").lower())
+                if q not in blob and (not q_clean or q_clean not in mac_clean):
+                    continue
             out.append(d)
 
         sm = self.sort_mode
-        if sm == 0: out.sort(key=lambda d: -(d["dbm"] if d.get("dbm") is not None else -105))
-        elif sm == 1: out.sort(key=lambda d: (d.get("ssid") or d.get("ip") or "z").lower())
-        elif sm == 2: out.sort(key=lambda d: (d.get("category") or d.get("type","Z"), -(d["dbm"] if d.get("dbm") is not None else -105)))
-        elif sm == 3: out.sort(key=lambda d: (d.get("chan",999), -(d["dbm"] if d.get("dbm") is not None else -105)))
+        if sm == 0:
+            # Distance / Signal Strength (closest / strongest first)
+            out.sort(key=lambda d: (_est_dist(d) if _est_dist(d) is not None else 9999.0, -(d["dbm"] if d.get("dbm") is not None else -105)))
+        elif sm == 1:
+            # Category (Recon categories first, then radio type, then strongest)
+            cat_pri = {"SKIM":0,"TRACK":1,"GLASS":2,"ALPR":3,"AXON":4,"CAM":5,"MIC":6,"DRONE":7,"IOT":8,"BLE":9,"WIFI":10,"LAN":11}
+            out.sort(key=lambda d: (cat_pri.get(d.get("category",""), 20), d.get("category","Z"), -(d["dbm"] if d.get("dbm") is not None else -105)))
+        elif sm == 2:
+            # Alphabetical (Name / SSID)
+            out.sort(key=lambda d: (d.get("ssid") or d.get("ip") or d.get("mac") or "z").lower())
+        elif sm == 3:
+            # Flagged & Starred first
+            out.sort(key=lambda d: (
+                0 if self.app.profiles.get((d.get("mac") or "").upper(), {}).get("starred") else 1,
+                0 if (d.get("mac") or "").upper() in self.app.flagged else 1,
+                0 if (d.get("mac") or "").upper() in self.app.pinned else 1,
+                -(d["dbm"] if d.get("dbm") is not None else -105),
+            ))
         elif sm == 4:
-            out.sort(key=lambda d: (0 if (d.get("mac") or d.get("ip","")).upper() in self.app.flagged else 1,
-                                    0 if (d.get("mac") or d.get("ip","")).upper() in self.app.pinned else 1,
-                                    0 if d.get("alert") else 1, -(d["dbm"] if d.get("dbm") is not None else -105)))
+            # Confidence % highest first
+            out.sort(key=lambda d: (-int(d.get("conf_pct") or 0), -CONF_RANK.get(d.get("confidence",""), 0), -(d["dbm"] if d.get("dbm") is not None else -105)))
         else:
-            out.sort(key=lambda d: (-CONF_RANK.get(d.get("confidence",""), 0), -(d["dbm"] if d.get("dbm") is not None else -105)))
+            # Channel
+            out.sort(key=lambda d: (d.get("chan",999), -(d["dbm"] if d.get("dbm") is not None else -105)))
         return out
 
     def fingerprint_selected(self, dev):
@@ -363,34 +416,74 @@ class WaveSpectrum:
         self.list_idx = 0
         self.app.notify(f"Total signals: {self.app.store.count()}")
 
+    def _aim_distance_color(self, dist_m, aim_deg):
+        """Color shifts dynamically with both pointing alignment and distance."""
+        if dist_m is None:
+            return C_MUTED
+        on_aim = (aim_deg is not None and abs(aim_deg) <= 22.0)
+        near_aim = (aim_deg is not None and abs(aim_deg) <= 50.0)
+        if dist_m < 1.6:
+            return C_RED if (on_aim or aim_deg is None) else C_ORANGE
+        if on_aim:
+            return C_GREEN if dist_m < 8.0 else C_CYAN
+        if near_aim:
+            return C_AMBER if dist_m < 5.0 else C_CYAN
+        return C_BLUE
+
     def _update_hunt(self, dbm):
-        if dbm is None: self.hunt_trend = "SIGNAL LOST"; return
-        if self.target: self.target["dbm"] = int(dbm)
+        if dbm is None:
+            self.hunt_trend = "SIGNAL LOST"; return
+        t = self.target
+        if t: t["dbm"] = int(dbm)
         self.hunt_smooth = float(dbm) if self.hunt_smooth is None else (0.45*float(dbm) + 0.55*self.hunt_smooth)
         self.hunt_max = self.hunt_smooth if self.hunt_max is None else max(self.hunt_max, self.hunt_smooth)
         if self.hunt_ref is None: self.hunt_ref = self.hunt_smooth
         self.hunt_history.append(self.hunt_smooth)
+
+        dist = _est_dist(self.hunt_smooth, t.get("type", "WIFI") if t else "WIFI")
+        if dist is not None:
+            self.dist_history.append(dist)
+
+        # Record directional Gyro-Sweep polar bin (36 sectors x 10 deg)
+        hdg = self.app.compass.heading
+        sec = int(((hdg + 5.0) % 360.0) // 10.0) % 36
+        prev = self.sweep_bins.get(sec)
+        self.sweep_bins[sec] = float(dbm) if prev is None else (0.55 * float(dbm) + 0.45 * prev)
+        if self.sweep_bins:
+            best_sec = max(self.sweep_bins, key=self.sweep_bins.get)
+            self.sweep_peak_deg = best_sec * 10.0
+            if t and t.get("mac"):
+                mac = t["mac"].upper()
+                st = self.app.rf_bearings.get(mac)
+                if st: st["bearing"] = self.sweep_peak_deg
+                else: self.app.rf_bearings[mac] = {"bearing": self.sweep_peak_deg, "peak_dbm": dbm, "last_dbm": dbm, "gps_pts": collections.deque(maxlen=24), "gps_est": None}
+
         if len(self.hunt_history) >= 6:
             hl = list(self.hunt_history); dl = sum(hl[-3:])/3.0 - sum(hl[-6:-3])/3.0
-            self.hunt_trend = ("RIGHT HERE!" if self.hunt_smooth >= -40 else ">> CLOSER <<" if dl >= 1.5 else
-                               "<< FURTHER >>" if dl <= -1.5 else "PEAK DIRECTION" if abs(self.hunt_smooth-self.hunt_max)<=1.5 else "STEADY / TURN")
-        else: self.hunt_trend = "SAMPLING..."
+            self.hunt_trend = ("HOT / VERY CLOSE" if self.hunt_smooth >= -44 else
+                               "WARMER" if dl >= 1.2 else
+                               "COLDER" if dl <= -1.2 else
+                               "PEAK SIGNAL" if abs(self.hunt_smooth - self.hunt_max) <= 1.5 else "STEADY")
+        else:
+            self.hunt_trend = "SAMPLING..."
+
         if self.hunt_audio and self.pane == 9:
             nm = max(0.0, min(1.0, (self.hunt_smooth + 95.0)/60.0))
             if time.monotonic() - self.hunt_last_beep >= max(0.14, 1.2 - nm*1.02):
                 self.hunt_last_beep = time.monotonic(); play_tone(int(440 + nm*1150), 28)
 
     def tick(self):
-        """Called smoothly at ~10 Hz by main loop — reads directly from shared DeviceStore."""
         if not self.running: return
         now = time.monotonic()
         dt = max(0.04, now - self._last_tick)
         self._last_tick = now
 
+        if self.pane == 9:
+            self.app.compass.update()
+
         pool = self.app.store.snapshot()
         tmacs = {(t.get("mac") or "").upper() for t in self.targets if t.get("mac")}
 
-        # 1. Update rolling waterfall bins
         bins = np.full(self.WF_BINS, -96.0, dtype=np.float32)
         sigma = max(2.2, min(6.5, 4.5 * (85.0 / max(22.0, self.win_span))))
         for d in pool:
@@ -405,7 +498,6 @@ class WaveSpectrum:
                 self._splat(bins, b, float(d["dbm"]) - age * 1.2, sigma=sigma)
         self._push_wf(bins)
 
-        # 2. Update Split-2 / Split-3 waterfalls if visible
         if self.pane == 7 and self.air_view in (2, 3):
             cnt = 3 if self.air_view == 3 else 2
             specs = self._split_specs(cnt)
@@ -425,15 +517,19 @@ class WaveSpectrum:
                 self.split_imgs[idx_s][1:] = self.split_imgs[idx_s][:-1]
                 self.split_imgs[idx_s][0] = THERMAL_LUT[c_idx]
 
-        # 3. Update live Signal Strength Hunt target from DeviceStore
         t = self.target
         if t and self.pane == 9:
             live = self.app.store.get(t.get("mac", ""))
-            if live and live.get("dbm") is not None and (now - live.get("ts", 0.0)) <= 6.0:
+            if live and live.get("dbm") is not None and (now - live.get("ts", 0.0)) <= 6.5:
                 t["ip"] = live.get("ip") or t.get("ip", "")
                 t["ports"] = live.get("ports") or t.get("ports", [])
                 t["guess"] = live.get("guess") or t.get("guess", "")
                 t["evidence"] = live.get("evidence") or t.get("evidence", [])
+                t["category"] = live.get("category") or t.get("category", t.get("cls", "RF"))
+                t["confidence"] = live.get("confidence", "")
+                t["conf_pct"] = live.get("conf_pct", 0)
+                t["follow_mins"] = live.get("follow_mins", 0)
+                t["follow_places"] = live.get("follow_places", 1)
                 self._update_hunt(live["dbm"])
             elif t.get("type") == "LAN" and t.get("ip"):
                 m = re.search(r"time=([\d.]+)", run_cmd(["ping","-c","1","-W","1",t["ip"]], timeout=2).stdout)
@@ -441,7 +537,6 @@ class WaveSpectrum:
             elif (now - (live.get("ts", 0.0) if live else 0.0)) > 8.0:
                 self._update_hunt(None)
 
-        # 4. Update summary stats
         aps = [d for d in pool if d.get("type") == "WIFI"]
         cnt = collections.Counter(ap["chan"] for ap in aps if ap.get("band") == self.band and ap.get("chan"))
         busy = cnt.most_common(1)[0][0] if cnt else "-"
@@ -458,7 +553,178 @@ class WaveSpectrum:
             "fps": 1.0 / dt,
         }
 
-    # ==================== RENDERING ====================
+    # ==================== HUNT RENDERING ====================
+    def _draw_hunt_line_graph(self, d, t):
+        dbm = self.hunt_smooth
+        nm = max(0.0, min(1.0, ((dbm if dbm is not None else -95.0) + 95.0) / 60.0))
+        dist = _est_dist(dbm, t.get("type", "WIFI"))
+        hdg = self.app.compass.heading
+        mac = (t.get("mac") or "").upper()
+        peak_deg = self.sweep_peak_deg
+        if peak_deg is None and mac in self.app.rf_bearings:
+            peak_deg = self.app.rf_bearings[mac].get("bearing")
+        aim_df = angle_diff(peak_deg, hdg) if peak_deg is not None else None
+        col = self._aim_distance_color(dist, aim_df)
+        pband, _, _ = proximity_band(dist, self.app.use_feet)
+
+        # Header card with dynamic aim + distance color border
+        d.rounded_rectangle((6, 21, W-6, 52), radius=5, fill=C_CARD, outline=col, width=2)
+        flg = "*" if mac in self.app.flagged else ""
+        d.text((12, 24), f"[{self.app.target_idx+1}/{len(self.targets)}] {flg}{t['name'][:14]}", fill=C_TEXT, font=F_SM_B)
+        aim_s = ("SWEEP TO AIM" if aim_df is None else
+                 "● POINTED AT IT" if abs(aim_df) <= 18 else
+                 f"< TURN LEFT {int(abs(aim_df))}°" if aim_df < 0 else f"TURN RIGHT {int(abs(aim_df))}° >")
+        d.text((12, 38), aim_s, fill=col, font=F_XS_B)
+        d.text((200, 23), f"{int(dbm)} dBm" if dbm is not None else "-- dBm", fill=col, font=F_LG_B)
+        d.text((200, 39), f"{fmt_dist(dist, self.app.use_feet)} {pband[:6]}", fill=C_AMBER, font=F_XS_B)
+
+        # Warmer/Colder signal strength line bar (shifts color with aim & distance!)
+        d.rounded_rectangle((6, 55, W-6, 86), radius=5, fill=C_CARD, outline=C_BORDER)
+        t_col = C_RED if "HOT" in self.hunt_trend else (C_GREEN if ("WARM" in self.hunt_trend or "PEAK" in self.hunt_trend) else (C_BLUE if "COLD" in self.hunt_trend else C_CYAN))
+        d.text((12, 58), self.hunt_trend, fill=t_col, font=F_MD_B)
+        if self.hunt_ref is not None and dbm is not None:
+            df_r = dbm - self.hunt_ref
+            d.text((152, 59), f"REF:{df_r:+.0f}dB", fill=C_GREEN if df_r >= 0 else C_RED, font=F_XS_B)
+        d.text((W-56, 59), "BEEP:ON" if self.hunt_audio else "MUTED", fill=C_GREEN if self.hunt_audio else C_MUTED, font=F_XS_B)
+
+        # Continuous glowing strength line + reference tick
+        lx1, ly1, lx2, ly2 = 12, 74, W - 12, 82
+        d.rounded_rectangle((lx1, ly1, lx2, ly2), radius=3, fill=(8, 12, 18), outline=C_BORDER)
+        fill_x = lx1 + max(4, int((lx2 - lx1) * nm))
+        d.rounded_rectangle((lx1, ly1, fill_x, ly2), radius=3, fill=col)
+        d.rectangle((fill_x - 2, ly1 - 2, fill_x + 2, ly2 + 2), fill=C_TEXT)
+
+        # Distance-over-time graph (lower = closer, clearly labeled!)
+        gx1, gy1, gx2, gy2 = 6, 90, W - 6, H - 20
+        d.rounded_rectangle((gx1, gy1, gx2, gy2), radius=5, fill=(7, 11, 17), outline=C_BORDER)
+        dhist = list(self.dist_history)
+        unit_lbl = "FT" if self.app.use_feet else "M"
+        d.text((gx1 + 4, gy1 + 2), f"DIST GRAPH ({unit_lbl}) — LOWER = CLOSER", fill=C_MUTED, font=F_XS)
+        if len(dhist) >= 2:
+            d_max = max(5.0, max(dhist) * 1.15)
+            d_min = 0.0
+            d.text((gx2 - 42, gy1 + 2), fmt_dist(d_max, self.app.use_feet), fill=C_MUTED, font=F_XS)
+            d.text((gx2 - 28, gy2 - 11), "0" + ("ft" if self.app.use_feet else "m"), fill=C_GREEN, font=F_XS)
+            pts = []
+            for i, dv in enumerate(dhist):
+                px = gx1 + 4 + int((gx2 - gx1 - 10) * i / max(1, len(dhist) - 1))
+                norm_d = max(0.0, min(1.0, (dv - d_min) / max(0.5, d_max - d_min)))
+                py = gy2 - 4 - int(norm_d * (gy2 - gy1 - 18))
+                pts.append((px, py))
+            d.line(pts, fill=col, width=2)
+            d.ellipse((pts[-1][0]-3, pts[-1][1]-3, pts[-1][0]+3, pts[-1][1]+3), fill=C_TEXT, outline=col)
+        else:
+            d.text((gx1 + 14, gy1 + 24), "Move slowly to plot distance trend...", fill=C_MUTED, font=F_XS)
+
+    def _draw_hunt_snitch_sweep(self, d, t):
+        """SnitchZero-style Gyro-Sweep polar radar + proximity band + 10-dot meter + tips."""
+        dbm = self.hunt_smooth
+        dist = _est_dist(dbm, t.get("type", "WIFI"))
+        hdg = self.app.compass.heading
+        pband, prng, pcol = proximity_band(dist, self.app.use_feet)
+
+        # Left side: Polar sweep radar (centered at 66, 86, radius 56)
+        cx, cy, rad = 66, 86, 54
+        d.ellipse((cx-rad, cy-rad, cx+rad, cy+rad), fill=(6, 16, 18), outline=(28, 96, 76), width=1)
+        for frac, lbl in ((0.33, "3ft" if self.app.use_feet else "1m"),
+                          (0.66, "10ft" if self.app.use_feet else "3m"),
+                          (1.0,  "35ft" if self.app.use_feet else "10m")):
+            rr = int(rad * frac)
+            d.ellipse((cx-rr, cy-rr, cx+rr, cy+rr), outline=(20, 74, 60), width=1)
+            d.text((cx + rr - 14, cy - 10), lbl, fill=(46, 140, 108), font=F_XS)
+        d.line((cx-rad, cy, cx+rad, cy), fill=(16, 52, 46))
+        d.line((cx, cy-rad, cx, cy+rad), fill=(16, 52, 46))
+
+        # Plot directional sweep dots (stronger = closer to center, matching SnitchZero)
+        if self.sweep_bins:
+            for sec, sdbm in self.sweep_bins.items():
+                deg = sec * 10.0
+                rel = math.radians(angle_diff(deg, hdg) - 90.0)
+                nm = max(0.0, min(1.0, (sdbm + 95.0) / 55.0))
+                rp = int((1.0 - nm * 0.85) * (rad - 5))
+                px, py = cx + int(rp * math.cos(rel)), cy + int(rp * math.sin(rel))
+                d.ellipse((px-2, py-2, px+2, py+2), fill=C_GREEN if nm > 0.55 else C_TEAL)
+
+        # Directional peak wedge arrow pointing toward strongest bearing
+        turn_txt = "Sweep slowly in place"
+        if self.sweep_peak_deg is not None and len(self.sweep_bins) >= 3:
+            df = angle_diff(self.sweep_peak_deg, hdg)
+            ang = math.radians(df - 90.0)
+            tip_x, tip_y = cx + int((rad - 4) * math.cos(ang)), cy + int((rad - 4) * math.sin(ang))
+            d.line((cx, cy, tip_x, tip_y), fill=C_AMBER, width=3)
+            d.ellipse((tip_x-4, tip_y-4, tip_x+4, tip_y+4), fill=C_AMBER)
+            if dist is not None and dist < 1.2:
+                turn_txt = "Within arm's reach!"
+            elif abs(df) <= 14:
+                turn_txt = "Straight ahead!"
+            else:
+                turn_txt = f"Turn {int(abs(df))}° {'left' if df < 0 else 'right'}"
+        elif dist is not None and dist < 1.2:
+            turn_txt = "Within arm's reach!"
+        d.ellipse((cx-4, cy-4, cx+4, cy+4), fill=C_AMBER)
+
+        # Right side: SnitchZero telemetry stack
+        rx = 128
+        cat = t.get("category") or t.get("cls", "RF")
+        ccol = CATEGORY_COLORS.get(cat, C_CYAN)
+        d.rounded_rectangle((rx, 24, rx + 44, 35), radius=2, fill=ccol)
+        d.text((rx + 3, 25), cat[:6], fill=C_BG, font=F_XS_B)
+        d.text((rx + 48, 25), t["name"][:18], fill=C_TEXT, font=F_XS_B)
+
+        d.text((rx, 39), pband, fill=pcol, font=F_LG_B)
+        d.text((rx, 56), f"{prng} ({fmt_dist(dist, self.app.use_feet)})", fill=C_MUTED, font=F_XS_B)
+
+        # 10-dot segmented signal meter + dBm
+        lit = int(max(0.0, min(1.0, ((dbm if dbm is not None else -95.0) + 95.0) / 55.0)) * 10)
+        for i in range(10):
+            dx = rx + i * 9
+            dot_c = (C_RED if i >= 8 else (C_AMBER if i >= 5 else C_GREEN)) if i < lit else (28, 38, 50)
+            d.ellipse((dx, 70, dx + 6, 76), fill=dot_c)
+        d.text((rx + 94, 68), f"{int(dbm)} dBm" if dbm is not None else "--", fill=C_TEXT, font=F_XS_B)
+
+        d.text((rx, 83), turn_txt[:26], fill=C_TEXT, font=F_SM_B)
+        tr_c = C_RED if "HOT" in self.hunt_trend else (C_GREEN if "WARM" in self.hunt_trend else (C_BLUE if "COLD" in self.hunt_trend else C_CYAN))
+        d.text((rx, 97), f"▲ {self.hunt_trend}" if ("WARM" in self.hunt_trend or "HOT" in self.hunt_trend) else f"● {self.hunt_trend}", fill=tr_c, font=F_XS_B)
+
+        if self.hunt_tips:
+            tip = SWEEP_TIPS[int(time.monotonic() // 7) % len(SWEEP_TIPS)]
+            d.rounded_rectangle((rx, 113, W-6, 146), radius=4, fill=(14, 20, 28), outline=C_BORDER)
+            d.text((rx+5, 116), f"TIP: {tip[:26]}", fill=C_AMBER, font=F_XS_B)
+            if len(tip) > 26: d.text((rx+5, 129), tip[26:56], fill=C_MUTED, font=F_XS)
+
+    def _draw_hunt_detail(self, d, t):
+        live = self.app.store.get(t.get("mac", "")) or t
+        mac = (t.get("mac") or "").upper()
+        cat = live.get("category") or t.get("cls", "RF")
+        ccol = CATEGORY_COLORS.get(cat, C_CYAN)
+        dist = _est_dist(live.get("dbm", t.get("dbm")), t.get("type", "WIFI"))
+        pband, prng, _ = proximity_band(dist, self.app.use_feet)
+        conf_s = f"{live.get('confidence','')} {live.get('conf_pct',0)}%" if live.get("conf_pct") else (live.get("confidence") or "RF")
+
+        d.rounded_rectangle((6, 21, W-6, H-20), radius=6, fill=C_CARD, outline=ccol)
+        d.rounded_rectangle((12, 26, 56, 37), radius=2, fill=ccol)
+        d.text((15, 27), cat[:6], fill=C_BG, font=F_XS_B)
+        d.text((62, 26), (t.get("name") or "")[:18], fill=C_TEXT, font=F_SM_B)
+        d.text((W-68, 26), conf_s[:10], fill=C_RED if "HIGH" in conf_s else C_AMBER, font=F_XS_B)
+
+        d.text((12, 41), f"{mac} · {pband} {prng} · {live.get('dbm','--')}dBm", fill=C_MUTED, font=F_MONO)
+        evs = list(live.get("evidence") or [])
+        if live.get("ports"):
+            evs.append(f"Open ports: {','.join(str(p) for p in live['ports'][:5])}")
+        notes = self.app.profiles.get(mac, {}).get("notes", "")
+        if notes:
+            evs.append(f"Note: {notes}")
+        if not evs:
+            evs = [f"Vendor: {live.get('vendor') or 'Unknown'}  Radio: {t.get('type','')} Ch:{t.get('chan',0)}"]
+        for i, line in enumerate(evs[:3]):
+            d.text((14, 57 + i * 14), f"• {line[:42]}", fill=C_CYAN if i == 0 else C_TEXT, font=F_XS_B if i == 0 else F_XS)
+
+        tip = get_tip(cat)
+        d.rounded_rectangle((12, 112, W-12, 143), radius=4, fill=(12, 18, 26), outline=C_BORDER)
+        d.text((16, 115), f"TIP: {tip[:44]}", fill=C_AMBER, font=F_XS_B)
+        if len(tip) > 44: d.text((16, 128), tip[44:90], fill=C_MUTED, font=F_XS)
+
+    # ==================== MAIN RENDER ====================
     def render(self, img, d):
         d.rectangle((0,0,W,19), fill=C_BAR); d.line((0,19,W,19), fill=C_BORDER)
         x = 3
@@ -524,8 +790,7 @@ class WaveSpectrum:
             elif self.air_view in (2, 3):
                 cnt = 3 if self.air_view == 3 else 2
                 specs = self._split_specs(cnt)
-                tot_h = (H - 19) - gy1
-                row_h = tot_h // cnt
+                tot_h = (H - 19) - gy1; row_h = tot_h // cnt
                 for i, (lbl, slo, shi, _) in enumerate(specs):
                     sy1 = gy1 + i * row_h; sh = row_h - 1
                     img.paste(Image.fromarray(self.split_imgs[i], mode="RGB").resize((W, max(8, sh)), RESAMPLE_NEAREST), (0, sy1))
@@ -545,12 +810,12 @@ class WaveSpectrum:
             self.app.draw_footer(d, [("2","Bnd"),("3","Vw/Sp"),("4","Flg"),("5","Pin"),("6","Iso"),("W/N","Zm"),("J","Rdr")])
 
         elif self.pane == 8:
-            sorts = ["RSSI","NAME","CAT","CH","FLAG","CONF"]
+            sorts = ["DIST","CAT","A-Z","FLG*","CONF","CH"]
             flbl = DEV_FILTERS[self.dev_filter % len(DEV_FILTERS)][1]
             items = self.filtered_devices()
             if self.search_mode:
                 d.rounded_rectangle((4,20,W-4,33), radius=3, fill=C_CARD_SEL, outline=C_AMBER)
-                d.text((8,22), f"SEARCH: {self.search_query}_   (ENT=Done, ESC=Clr)", fill=C_AMBER, font=F_XS_B)
+                d.text((8,22), f"FIND NAME/MAC: {self.search_query}_ (ENT=Ok ESC=Clr)", fill=C_AMBER, font=F_XS_B)
             else:
                 st_s = "PAUSED" if self.paused else f"SRT:{sorts[self.sort_mode]}"
                 q_s = f" [{self.search_query[:8]}]" if self.search_query else ""
@@ -560,72 +825,44 @@ class WaveSpectrum:
                 d.text((48,76), "Scanning all radios... (R=Force)", fill=C_MUTED, font=F_MD)
             else:
                 self.app.draw_list(d, items, self._draw_dev_row, top_y=34, visible=4, row_h=27, idx=self.list_idx)
-            self.app.draw_footer(d, [("3","Cat"),("4","Flg"),("5","Pin"),("6","Iso"),("A","Src"),("P","Frz"),("J","Rdr")])
+            self.app.draw_footer(d, [("3","Cat"),("S","Srt"),("A","Find"),("4","Flg"),("5","Pin"),("6","Iso"),("D","Ign")])
 
-        else:  # Pane 9: Signal Strength Hunt
+        else:  # Pane 9: Hunt
             if not self.target:
                 d.text((28,60), "No Target Locked.", fill=C_TEXT, font=F_MD_B)
                 d.text((28,80), "Lock a signal on Air (7), Dev (8),", fill=C_MUTED, font=F_SM)
-                d.text((28,94), "or Radar using 6 / ENTER.", fill=C_CYAN, font=F_SM_B)
-            elif self.hunt_detail:
-                t = self.target
-                live = self.app.store.get(t.get("mac","")) or t
-                d.rounded_rectangle((8,23,W-8,H-22), radius=7, fill=C_CARD, outline=C_CYAN)
-                d.text((16,27), f"EVIDENCE ({self.app.target_idx+1}/{len(self.targets)}): {live.get('guess') or live.get('cls','RF')}", fill=C_CYAN, font=F_SM_B)
-                p_s = ",".join(str(p) for p in live.get("ports",[])) or "Press O to probe ports"
-                ev_s = ", ".join(live.get("evidence") or []) or "Passive RF match"
-                for i, (k, v) in enumerate([
-                    ("Name", (t.get("name") or "")[:26]),
-                    ("MAC/OUI", f"{t.get('mac','')} {(live.get('vendor') or t.get('vendor',''))[:11]}"),
-                    ("Evidence", ev_s[:32]),
-                    ("IP/Ports", f"{live.get('ip') or 'NoIP'} [{p_s[:18]}]"),
-                    ("Radio", f"{t.get('type','')} {t.get('band','')} Ch:{t.get('chan',0)} ({int(_safe_freq(t.get('freq',2412)))}M)"),
-                ]):
-                    d.text((16,44+i*18), f"{k:<9}:", fill=C_MUTED, font=F_SM_B)
-                    d.text((80,44+i*18), v[:32], fill=C_TEXT, font=F_MONO)
+                d.text((28,94), "Saved, or Radar using 6 / ENTER.", fill=C_CYAN, font=F_SM_B)
+                self.app.draw_footer(d, [("Q/E","Tab"),("U","m/ft"),("J","Rdr")])
             else:
-                t, dbm = self.target, self.hunt_smooth
-                nm = max(0.0, min(1.0, ((dbm if dbm is not None else -95.0)+95.0)/60.0))
-                txp = -52.0 if t.get("type") == "BLE" else -45.0
-                dist = rssi_to_dist(dbm, tx_power=txp)
-                col = C_GREEN if any(k in self.hunt_trend for k in ("CLOSER","HERE","PEAK")) else (C_RED if any(k in self.hunt_trend for k in ("FURTHER","LOST")) else C_CYAN)
-                d.rounded_rectangle((6,22,W-6,55), radius=6, fill=C_CARD, outline=col)
-                d.text((12,25), f"[{self.app.target_idx+1}/{len(self.targets)}] {t['name'][:15]}", fill=C_TEXT, font=F_SM_B)
-                d.text((12,39), f"{t['mac'][:17]} {(t.get('guess') or t.get('vendor',''))[:9]}", fill=C_MUTED, font=F_MONO)
-                d.text((204,24), f"{int(dbm)} dBm" if dbm is not None else "-- dBm", fill=col, font=F_LG_B)
-                d.text((204,41), f"~{fmt_dist(dist, self.app.use_feet)}", fill=C_AMBER, font=F_SM_B)
-                if self.hunt_ref is not None and dbm is not None:
-                    df = dbm - self.hunt_ref; d.text((260,41), f"{df:+.0f}dB", fill=C_GREEN if df>=0 else C_RED, font=F_SM_B)
-                d.rounded_rectangle((6,59,W-6,93), radius=6, fill=C_CARD, outline=C_BORDER)
-                d.text((12,63), self.hunt_trend, fill=col, font=F_MD_B)
-                d.text((168,64), f"MAX:{int(self.hunt_max)}" if self.hunt_max is not None else "", fill=C_AMBER, font=F_XS_B)
-                d.text((W-58,64), "BEEP:ON" if self.hunt_audio else "BEEP:OFF", fill=C_GREEN if self.hunt_audio else C_MUTED, font=F_XS_B)
-                d.rounded_rectangle((12,80,W-12,88), radius=3, fill=C_BG)
-                d.rounded_rectangle((12,80,12+max(4,int((W-24)*nm)),88), radius=3, fill=tuple(int(c) for c in THERMAL_LUT[int(nm*255)]))
-                sx1, sy1, sx2, sy2 = 6, 97, W-6, H-22
-                d.rounded_rectangle((sx1,sy1,sx2,sy2), radius=5, fill=(7,10,16), outline=C_BORDER)
-                hist = list(self.hunt_history)
-                if len(hist) >= 2:
-                    d.line([(sx1+4+int((sx2-sx1-8)*i/max(1,len(hist)-1)), sy2-4-int(((max(-95.0,min(-30.0,v))+95.0)/65.0)*(sy2-sy1-8))) for i, v in enumerate(hist)], fill=C_CYAN, width=2)
-            self.app.draw_footer(d, [("2","Bnd"),("3","Evd"),("4","Flg"),("5","Pin"),("6","Iso"),("U","m/ft"),("J","Rdr")])
+                if self.hunt_view == 0:
+                    self._draw_hunt_line_graph(d, self.target)
+                    self.app.draw_footer(d, [("3","Swp"),("4","Flg"),("5","Pin"),("6","Iso"),("G","Bp"),("U","m/ft"),("J","Rdr")])
+                elif self.hunt_view == 1:
+                    self._draw_hunt_snitch_sweep(d, self.target)
+                    self.app.draw_footer(d, [("3","Evd"),("S","Clr"),("4","Flg"),("5","Pin"),("G","Bp"),("T","Tip"),("J","Rdr")])
+                else:
+                    self._draw_hunt_detail(d, self.target)
+                    self.app.draw_footer(d, [("3","Grph"),("4","Flg"),("5","Pin"),("6","Iso"),("O","Prt"),("D","Ign"),("J","Rdr")])
 
     def _draw_dev_row(self, d, it, y, sel):
         k = (it.get("mac") or it.get("ip","")).upper()
         flg, pin = (k in self.app.flagged), (k in self.app.pinned)
+        star = bool(self.app.profiles.get(k, {}).get("starred"))
         is_tgt = any((t.get("mac") or t.get("ip","")).upper() == k for t in self.targets)
         cat = it.get("alert") or it.get("cls") or it.get("type","RF")
         conf = (it.get("confidence") or "")[:1]
         bdg = f"{cat[:4]}{conf}" if conf else cat[:5]
-        bc = C_RED if (flg or is_tgt) else (C_AMBER if pin else it.get("acol", CATEGORY_COLORS.get(cat, C_CYAN)))
+        bc = C_RED if (flg or is_tgt) else (C_AMBER if (pin or star) else it.get("acol", CATEGORY_COLORS.get(cat, C_CYAN)))
         d.rounded_rectangle((10,y+3,50,y+15), radius=2, fill=bc); d.text((12,y+4), bdg[:5], fill=C_BG, font=F_XS_B)
-        if is_tgt or flg or pin: d.text((12,y+15), "TGT" if is_tgt else ("FLAG" if flg else "PIN"), fill=bc, font=F_XS_B)
-        d.text((55,y+2), (it.get("ssid") or it.get("ip") or k)[:18], fill=C_TEXT, font=F_SM_B if sel else F_SM)
+        if is_tgt or flg or star or pin:
+            d.text((12,y+15), "TGT" if is_tgt else ("FLAG" if flg else ("★PIN" if star else "PIN")), fill=bc, font=F_XS_B)
+        name_s = ("★" if star else "") + (it.get("ssid") or it.get("ip") or k)
+        d.text((55,y+2), name_s[:18], fill=C_TEXT, font=F_SM_B if sel else F_SM)
         ev = (it.get("evidence") or [""])[0]
         sub = it.get("guess") or (ev if ev else f"{it.get('ip') or it.get('mac','')} {it.get('vendor','')[:9]}")
         d.text((55,y+15), sub[:28], fill=C_AMBER if ev else (C_CYAN if it.get("guess") else C_MUTED), font=F_MONO)
         if it.get("dbm") is not None:
-            txp = -52.0 if it.get("type") == "BLE" else -45.0
-            dist = rssi_to_dist(it["dbm"], tx_power=txp)
+            dist = _est_dist(it)
             d.text((W-60,y+3), f"{it['dbm']}dB", fill=C_GREEN if it["dbm"]>-65 else (C_AMBER if it["dbm"]>-80 else C_RED), font=F_SM_B)
             d.text((W-60,y+15), fmt_dist(dist, self.app.use_feet), fill=C_MUTED, font=F_XS)
         else:
@@ -637,8 +874,9 @@ class WaveSpectrum:
         ok = code in (ecodes.KEY_ENTER, ecodes.KEY_KPENTER, ecodes.KEY_SPACE) and val == 1
 
         if self.search_mode and self.pane == 8:
-            if ok: self.search_mode = False
-            elif val == 1 and code in KEY_CHARS and len(self.search_query) < 16:
+            if code in (ecodes.KEY_ENTER, ecodes.KEY_KPENTER) and val == 1:
+                self.search_mode = False
+            elif val == 1 and code in KEY_CHARS and len(self.search_query) < 20:
                 self.search_query += KEY_CHARS[code]; self.list_idx = 0
             return
 
@@ -652,7 +890,7 @@ class WaveSpectrum:
         if val == 1 and code == ecodes.KEY_9: self.pane = 9; return
         if val == 1 and code == ecodes.KEY_U: self.app.toggle_units(); return
 
-        if val == 1 and code in (ecodes.KEY_1, ecodes.KEY_I):
+        if val == 1 and code == ecodes.KEY_1:
             srcs = self.sources()
             self.source = srcs[(srcs.index(self.source)+1)%len(srcs)] if self.source in srcs else srcs[0]
             bands = self.bands_for_source(self.source)
@@ -672,18 +910,16 @@ class WaveSpectrum:
             it = self._active_item()
             if it:
                 self.app.toggle_target(it)
-                self.hunt_history.clear(); self.hunt_smooth = self.hunt_max = self.hunt_ref = None
-                self.reset_wf()
+                self.reset_hunt_state(); self.reset_wf()
             elif self.targets:
                 self.app.isolated = not self.app.isolated
                 self.app.sync_scan_targets(); self.reset_wf()
                 self.app.notify("ISO ON" if self.app.isolated else "WIDE NET")
             return
         if val == 1 and code == ecodes.KEY_J:
-            # Send locked target OR current Device Category directly to Radar!
             if self.pane == 8 and not self.app.isolated:
                 fcode = DEV_FILTERS[self.dev_filter % len(DEV_FILTERS)][0]
-                layer = fcode if fcode in ("ALL","ALERTS","ALPR","GLASS","CAM","MIC","TRACK","DRONE") else "ALL"
+                layer = fcode if fcode in ("ALL","FLAGGED","ALERTS","SKIM","TRACK","GLASS","ALPR","CAM","MIC","DRONE") else "ALL"
                 self.app.jump_to_radar(layer)
             else:
                 it = self._active_item()
@@ -717,44 +953,69 @@ class WaveSpectrum:
                 if len(u) > 1: self.cursor_sub = (self.cursor_sub + 1) % len(u)
                 elif u:
                     self.app.toggle_target(u[0])
-                    self.hunt_history.clear(); self.hunt_smooth = self.hunt_max = self.hunt_ref = None
-                    self.reset_wf()
+                    self.reset_hunt_state(); self.reset_wf()
 
         elif self.pane == 8:
             items = self.filtered_devices()
             if up and items: self.list_idx = (self.list_idx - 1) % len(items)
             elif down and items: self.list_idx = (self.list_idx + 1) % len(items)
-            elif val == 1 and code == ecodes.KEY_3: self.dev_filter = (self.dev_filter + 1) % len(DEV_FILTERS); self.list_idx = 0
-            elif val == 1 and code in (ecodes.KEY_A, ecodes.KEY_SLASH): self.search_mode = True
+            elif val == 1 and code == ecodes.KEY_3:
+                self.dev_filter = (self.dev_filter + 1) % len(DEV_FILTERS); self.list_idx = 0
+                self.app.notify(f"Filter: {DEV_FILTERS[self.dev_filter][1]}")
+            elif val == 1 and code in (ecodes.KEY_A, ecodes.KEY_SLASH):
+                self.search_mode = True
             elif val == 1 and code == ecodes.KEY_P:
                 self.paused = not self.paused
                 if self.paused: self.frozen_devices = self.app.store.snapshot()
                 self.app.notify("List PAUSED" if self.paused else "Live refresh ON")
             elif val == 1 and code == ecodes.KEY_S:
                 self.sort_mode = (self.sort_mode + 1) % 6; self.list_idx = 0
-                self.app.notify(f"Sort: {['RSSI','NAME','CAT','CH','FLAG','CONF'][self.sort_mode]}")
+                self.app.notify(f"Sort: {['DIST/RSSI','CATEGORY','A-Z NAME','FLAG/STAR','CONF %','CHANNEL'][self.sort_mode]}")
+            elif val == 1 and code in (ecodes.KEY_D, ecodes.KEY_I) and items:
+                dev = items[self.list_idx % len(items)]
+                if hasattr(self.app, "ignore_signal"):
+                    self.app.ignore_signal(dev.get("mac") or dev.get("ip",""), dev.get("ssid",""))
+                else:
+                    self.app.store.set_ignored(dev.get("mac",""), True)
+                    self.app.notify(f"Ignored {(dev.get('ssid') or '')[:14]} (0=Rst)")
+            elif val == 1 and code == ecodes.KEY_0:
+                if hasattr(self.app, "restore_ignored"): self.app.restore_ignored()
+                else: self.app.store.clear_ignored(); self.app.notify("Restored ignored")
             elif val == 1 and code == ecodes.KEY_R:
                 self.app.start_worker("Rescanning radios...", self.full_rescan)
             elif val == 1 and code == ecodes.KEY_O and items:
                 dev = items[self.list_idx % len(items)]
                 self.app.start_worker(f"Probing {dev.get('ip') or 'MAC'}...", lambda: self.fingerprint_selected(dev))
-            elif val == 1 and code == ecodes.KEY_0:
-                self.app.store.clear_ignored(); self.app.notify("Restored ignored devices")
-            elif val == 1 and code == ecodes.KEY_X and False: pass
+            elif val == 1 and code == ecodes.KEY_H and items:
+                self.app.toggle_target(items[self.list_idx % len(items)])
+                self.reset_hunt_state(); self.pane = 9
             elif ok and items:
                 self.app.toggle_target(items[self.list_idx % len(items)])
-                self.hunt_history.clear(); self.hunt_smooth = self.hunt_max = self.hunt_ref = None
-                self.reset_wf()
+                self.reset_hunt_state(); self.reset_wf()
 
         elif self.pane == 9:
-            if val == 1 and code == ecodes.KEY_3: self.hunt_detail = not self.hunt_detail
+            if val == 1 and code == ecodes.KEY_3:
+                self.hunt_view = (self.hunt_view + 1) % 3
+                self.app.notify(f"Hunt: {['LINE + DIST GRAPH','GYRO SWEEP RADAR','EVIDENCE & TIPS'][self.hunt_view]}")
+            elif val == 1 and code == ecodes.KEY_S:
+                self.sweep_bins.clear(); self.sweep_peak_deg = None
+                self.app.notify("Gyro sweep cleared")
+            elif val == 1 and code == ecodes.KEY_T:
+                self.hunt_tips = not self.hunt_tips
+                self.app.notify("Tips ON" if self.hunt_tips else "Tips OFF")
             elif val == 1 and code == ecodes.KEY_P and self.hunt_smooth is not None:
                 self.hunt_ref = self.hunt_smooth; self.app.notify(f"Ref: {int(self.hunt_ref)} dBm")
-            elif val == 1 and code == ecodes.KEY_G:
-                self.hunt_audio = not self.hunt_audio; self.app.notify("Beep ON" if self.hunt_audio else "Beep OFF")
+            elif val == 1 and code in (ecodes.KEY_G, ecodes.KEY_M):
+                self.hunt_audio = not self.hunt_audio; self.app.notify("Geiger Beep ON" if self.hunt_audio else "Muted")
+            elif val == 1 and code in (ecodes.KEY_D, ecodes.KEY_I) and self.target:
+                if hasattr(self.app, "ignore_signal"):
+                    self.app.ignore_signal(self.target.get("mac",""), self.target.get("name",""))
+                else:
+                    self.app.store.set_ignored(self.target.get("mac",""), True)
+                self.reset_hunt_state()
             elif val == 1 and code in (ecodes.KEY_N, ecodes.KEY_ENTER) and len(self.targets) > 1:
                 self.app.target_idx = (self.app.target_idx + 1) % len(self.targets)
-                self.hunt_history.clear(); self.hunt_smooth = self.hunt_max = self.hunt_ref = None
+                self.reset_hunt_state()
                 self.app.notify(f"Target {self.app.target_idx+1}/{len(self.targets)}: {self.target['name'][:12]}")
             elif val == 1 and code == ecodes.KEY_O and self.target:
                 self.app.start_worker("Probing ports...", lambda: self.fingerprint_selected(self.target))
