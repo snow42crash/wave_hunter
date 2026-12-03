@@ -1,15 +1,15 @@
 param(
     [string]$PiUser  = "snow_42_crash",
     [string]$PiHost  = "SnowCrash",
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.0.1"
 )
 $ErrorActionPreference = "Stop"
-$SrcDir = Join-Path $PSScriptRoot "src\wave_hunter"
-$ShPath = Join-Path $PSScriptRoot "packaging\build_remote.sh"
+$SrcDir    = Join-Path $PSScriptRoot "src\wave_hunter"
+$ShPath    = Join-Path $PSScriptRoot "packaging\build_remote.sh"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 Write-Host "Uploading Wave Hunter v$Version to ${PiUser}@${PiHost}..." -ForegroundColor Cyan
-& ssh "${PiUser}@${PiHost}" "rm -rf ~/wave-hunter-build/pkg && mkdir -p ~/wave-hunter-build/pkg/DEBIAN ~/wave-hunter-build/pkg/usr/lib/wave-hunter ~/wave-hunter-build/pkg/usr/local/bin"
+& ssh "${PiUser}@${PiHost}" "rm -rf ~/wave-hunter-build/pkg && mkdir -p ~/wave-hunter-build/pkg/DEBIAN ~/wave-hunter-build/pkg/usr/lib/wave-hunter"
 if ($LASTEXITCODE -ne 0) { throw "SSH directory setup failed." }
 
 & scp "$SrcDir\*.py" "${PiUser}@${PiHost}:~/wave-hunter-build/pkg/usr/lib/wave-hunter/"
