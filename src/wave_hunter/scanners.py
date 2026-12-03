@@ -1,12 +1,11 @@
-﻿#!/usr/bin/env python3
-"""Wave Hunter — Quartermaster-grade parallel multi-radio & continuous BLE passive scanner."""
-import collections, concurrent.futures, datetime, json, os, re, select, shutil
+#!/usr/bin/env python3
+"""Wave Hunter v1.1 — Parallel multi-radio & continuous BLE scanner with follower/place tracking."""
+import collections, concurrent.futures, datetime, json, math, os, re, select, shutil
 import socket, struct, subprocess, threading, time
 from signatures import (
-    PORT_HINTS, oui_lookup, classify_device, is_ble_human_signature,
+    PORT_HINTS, oui_lookup, classify_device, confidence_pct,
 )
 
-# Valid US Wi-Fi channels (skip disabled 12-14 on 2.4 GHz)
 CH_24 = list(range(1, 12))
 CH_5  = [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165]
 CH_6  = [1,5,9,13,17,21,25,29,33,37,45,53,61,69,77,85,93,101,109,117,133,149,165,181,197]
@@ -63,9 +62,7 @@ def get_default_net():
     m_c = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+/\d+)", run_cmd(["ip", "-4", "-o", "addr", "show", "dev", dev], timeout=3).stdout)
     return dev, gw, (m_c.group(1) if m_c else "")
 
-# ==================== RAW 802.11 RADIOTAP + VENDOR IE PARSER ====================
 def parse_radiotap_80211(pkt):
-    """Extract (freq, dbm, mac, ssid, is_probe, sec, remote_id) from raw 802.11 Radiotap."""
     n = len(pkt)
     if n < 32: return None
     it_len = struct.unpack_from("<H", pkt, 2)[0]
@@ -99,18 +96,17 @@ def parse_radiotap_80211(pkt):
 
     ssid, is_probe, sec, remote_id = "", False, "", False
     if ftype == 0:
-        if fsub in (8, 5):  # Beacon / Probe Resp
+        if fsub in (8, 5):
             ie_off = m0 + 36
             cap = struct.unpack_from("<H", pkt, m0 + 34)[0] if m0 + 36 <= n else 0
             sec = "WEP" if (cap & 0x0010) else "OPEN"
-        elif fsub == 4:     # Probe Request
+        elif fsub == 4:
             ie_off = m0 + 24
             is_probe = True
             sec = "PROBE"
         else:
             ie_off = n
 
-        # Walk Information Elements (SSID, RSN, Vendor Specific 0xDD for Remote ID FA:0B:BC)
         while ie_off + 2 <= n:
             eid, elen = pkt[ie_off], pkt[ie_off + 1]
             ie_off += 2
@@ -184,7 +180,6 @@ def do_lan_scan():
     ]
 
 def probe_device_ports(ip):
-    """Fast concurrent TCP port probe returning (open_ports, best_guess)."""
     if not ip: return [], ""
     open_p, guess = [], ""
     def _chk(row):
@@ -201,18 +196,37 @@ def probe_device_ports(ip):
                 if not guess: guess = res[1]
     return open_p, guess
 
+def _haversine_m(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    a = math.sin(dp/2)**2 + math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+    return 12742000.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
 # ==================== UNIFIED THREAD-SAFE DEVICE STORE ====================
 class DeviceStore:
     def __init__(self):
         self._lock = threading.RLock()
-        self._devs = {}          # key (UPPER MAC or ID) -> unified device dict
-        self._logged_ts = {}     # key -> last time logged to jsonl
+        self._devs = {}
+        self._logged_ts = {}
+        self._ignored_macs = set()
+        self.gps_provider = None   # Optional callable() -> (fix, lat, lon)
         self.total_frames = 0
+
+    def load_ignored(self, macs):
+        with self._lock:
+            self._ignored_macs = {m.upper() for m in (macs or []) if m}
+            for k, d in self._devs.items():
+                d["ignored"] = (k in self._ignored_macs)
 
     def upsert(self, data):
         now = time.monotonic()
         key = (data.get("mac") or data.get("ip") or "").upper().strip()
         if not key: return None
+        gps_fix, glat, glon = False, 0.0, 0.0
+        if self.gps_provider:
+            try: gps_fix, glat, glon = self.gps_provider()
+            except Exception: pass
+
         with self._lock:
             self.total_frames += 1
             cur = self._devs.get(key)
@@ -238,10 +252,13 @@ class DeviceStore:
                     "first_seen": now,
                     "ts": now,
                     "seen_count": 1,
-                    "rssi_hist": collections.deque(maxlen=16),
+                    "rssi_hist": collections.deque(maxlen=20),
                     "snooze_until": 0.0,
-                    "ignored": False,
+                    "ignored": key in self._ignored_macs,
                     "follower": False,
+                    "follow_mins": 0,
+                    "follow_places": 1,
+                    "_places": [(glat, glon)] if gps_fix else [],
                 }
                 if cur["dbm"] is not None:
                     cur["rssi_hist"].append(int(cur["dbm"]))
@@ -249,7 +266,6 @@ class DeviceStore:
             else:
                 cur["ts"] = now
                 cur["seen_count"] += 1
-                # Preserve non-generic SSID / name
                 new_ssid = data.get("ssid", "")
                 if new_ssid and new_ssid not in ("<hidden>", "<probe>", "BLE Device", key):
                     cur["ssid"] = new_ssid
@@ -270,21 +286,29 @@ class DeviceStore:
                     for v in (data.get(fld) or []):
                         if v not in cur[fld]: cur[fld].append(v)
 
-                # Follower detection: BLE or probe device persisting > 90s with >= 6 sightings
-                if (cur["type"] == "BLE" or cur["sec"] == "PROBE") and cur["seen_count"] >= 6 and (now - cur["first_seen"]) >= 90.0:
+                # Track distinct physical places when GPS has a fix (> 80m apart)
+                if gps_fix:
+                    pts = cur["_places"]
+                    if not pts or all(_haversine_m(glat, glon, plat, plon) >= 80.0 for plat, plon in pts):
+                        pts.append((glat, glon))
+                        if len(pts) > 12: pts.pop(0)
+                    cur["follow_places"] = max(1, len(pts))
+
+                elapsed = now - cur["first_seen"]
+                cur["follow_mins"] = int(elapsed // 60)
+                if (cur["type"] == "BLE" or cur["sec"] == "PROBE") and cur["seen_count"] >= 6 and (elapsed >= 90.0 or cur["follow_places"] >= 2):
                     cur["follower"] = True
 
-            # Re-run evidence-graded classification
             cat, alert, conf, ev, col, is_iot = classify_device(cur)
             cur["category"] = cat
             cur["cls"] = alert or cat
             cur["alert"] = alert
             cur["confidence"] = conf
+            cur["conf_pct"] = confidence_pct(conf, ev)
             cur["evidence"] = ev
             cur["acol"] = col
             cur["is_iot"] = is_iot
 
-            # Append high-confidence recon sightings to persistent JSONL log (max 1/min per MAC)
             if alert and conf in ("HIGH", "MED") and (now - self._logged_ts.get(key, -999.0)) >= 60.0:
                 self._logged_ts[key] = now
                 self._log_sighting(cur)
@@ -297,8 +321,8 @@ class DeviceStore:
                 "time": datetime.datetime.now().isoformat(timespec="seconds"),
                 "mac": dev["mac"], "name": dev["ssid"], "type": dev["type"],
                 "category": dev["category"], "confidence": dev["confidence"],
-                "evidence": dev["evidence"], "dbm": dev["dbm"], "freq": dev["freq"],
-                "vendor": dev["vendor"],
+                "conf_pct": dev.get("conf_pct", 0), "evidence": dev["evidence"],
+                "dbm": dev["dbm"], "freq": dev["freq"], "vendor": dev["vendor"],
             }
             with open(SIGHTING_LOG, "a") as f:
                 f.write(json.dumps(rec) + "\n")
@@ -318,8 +342,12 @@ class DeviceStore:
             return dict(d) if d else None
 
     def set_ignored(self, mac, ignored=True):
+        k = (mac or "").upper()
+        if not k: return
         with self._lock:
-            d = self._devs.get((mac or "").upper())
+            if ignored: self._ignored_macs.add(k)
+            else: self._ignored_macs.discard(k)
+            d = self._devs.get(k)
             if d: d["ignored"] = ignored
 
     def snooze(self, mac, secs=300.0):
@@ -329,6 +357,7 @@ class DeviceStore:
 
     def clear_ignored(self):
         with self._lock:
+            self._ignored_macs.clear()
             for d in self._devs.values():
                 d["ignored"] = False
                 d["snooze_until"] = 0.0
@@ -341,25 +370,23 @@ class DeviceStore:
         with self._lock:
             self._devs.clear()
 
-# ==================== PARALLEL QUARTERMASTER-STYLE SCAN MANAGER ====================
+# ==================== PARALLEL SCAN MANAGER ====================
 class ScanManager:
-    """Runs concurrent Wi-Fi (monitor + managed), continuous passive BLE (btmon), LAN, and Sub-GHz threads."""
     def __init__(self, store, hw_caps):
         self.store = store
         self.caps = hw_caps
         self.running = False
-        self.target_channels = []     # Optional channel lock list for isolated hunting
-        self.active_band = "2.4"      # Hint for monitor-mode hopping
+        self.target_channels = []
+        self.active_band = "2.4"
         self.subg_freq = "433.92M"
-        self.on_radiotap_cb = None    # Optional callback(freq, dbm, mac, ssid) for BioRadar
+        self.on_radiotap_cb = None
         self._procs = []
         self._threads = []
 
     def start(self, enable_subg=False):
         if self.running: return
         self.running = True
-        ifaces = get_wifi_ifaces()
-        for ifn in ifaces:
+        for ifn in get_wifi_ifaces():
             if get_iface_mode(ifn) == "monitor":
                 t = threading.Thread(target=self._monitor_loop, args=(ifn,), daemon=True)
             else:
@@ -391,7 +418,6 @@ class ScanManager:
         self._procs.append(p)
         return p
 
-    # ---- 1. Monitor-Mode Raw 802.11 Radiotap Thread ----
     def _monitor_loop(self, iface):
         ensure_iface_up(iface)
         sock = None
@@ -416,7 +442,6 @@ class ScanManager:
                     if "6" in iface_bands and self.active_band in ("6", "MIX"): chs.extend(CH_6)
                     if not chs: chs = CH_24
 
-                # Beacon-safe dwell (160 ms > 102.4 ms beacon interval)
                 if now - last_hop >= 0.16:
                     ch = chs[hop_i % len(chs)]
                     run_cmd(["iw", "dev", iface, "set", "channel", str(ch)], timeout=1)
@@ -444,7 +469,6 @@ class ScanManager:
                 try: sock.close()
                 except Exception: pass
 
-    # ---- 2. Managed Wi-Fi Parallel Thread (SSH-safe wlan0) ----
     def _managed_wifi_loop(self, iface):
         while self.running:
             if get_iface_mode(iface) != "monitor":
@@ -455,11 +479,8 @@ class ScanManager:
                 if not self.running: break
                 time.sleep(0.1)
 
-    # ---- 3. Continuous Passive BLE HCI Advertisement Parser (btmon + bluetoothctl) ----
     def _ble_continuous_loop(self):
-        # Keep BlueZ scanning continuously without restarting every 2s
-        bt_ctl = None
-        bt_mon = None
+        bt_ctl = bt_mon = None
         try:
             if shutil.which("bluetoothctl"):
                 bt_ctl = self._spawn(
@@ -467,10 +488,8 @@ class ScanManager:
                     stderr=subprocess.DEVNULL, text=True, bufsize=1,
                 )
                 try:
-                    bt_ctl.stdin.write("power on\nscan on\n")
-                    bt_ctl.stdin.flush()
-                except Exception:
-                    pass
+                    bt_ctl.stdin.write("power on\nscan on\n"); bt_ctl.stdin.flush()
+                except Exception: pass
 
             if shutil.which("btmon"):
                 cmd = (["stdbuf", "-oL", "btmon"] if shutil.which("stdbuf") else ["btmon"])
@@ -482,8 +501,7 @@ class ScanManager:
             pass
         finally:
             if bt_ctl and bt_ctl.poll() is None:
-                try:
-                    bt_ctl.stdin.write("scan off\nquit\n"); bt_ctl.stdin.flush()
+                try: bt_ctl.stdin.write("scan off\nquit\n"); bt_ctl.stdin.flush()
                 except Exception: pass
                 try: bt_ctl.terminate()
                 except Exception: pass
@@ -492,7 +510,6 @@ class ScanManager:
                 except Exception: pass
 
     def _parse_btmon(self, proc):
-        """Stream HCI LE Advertising Reports for MAC, RSSI, Name, Company ID, UUIDs & Apple Continuity."""
         cur = None
         re_addr = re.compile(r"Address:\s+([0-9A-F:]{17})", re.I)
         re_rssi = re.compile(r"RSSI:\s+(-?\d+)\s+dBm", re.I)
@@ -523,7 +540,9 @@ class ScanManager:
 
             ma = re_addr.search(s)
             if ma:
-                if cur["mac"]: _flush(cur); cur = {"mac": "", "name": "", "rssi": -82, "cids": [], "uuids": [], "apple": [], "last_cid": None}
+                if cur["mac"]:
+                    _flush(cur)
+                    cur = {"mac": "", "name": "", "rssi": -82, "cids": [], "uuids": [], "apple": [], "last_cid": None}
                 cur["mac"] = ma.group(1).upper(); continue
             mr = re_rssi.search(s)
             if mr: cur["rssi"] = int(mr.group(1)); continue
@@ -548,8 +567,7 @@ class ScanManager:
                     try:
                         atype = int(hex_b[:2], 16)
                         if atype not in cur["apple"]: cur["apple"].append(atype)
-                    except ValueError:
-                        pass
+                    except ValueError: pass
         _flush(cur)
 
     def _parse_btctl(self, proc):
@@ -569,7 +587,6 @@ class ScanManager:
                 rec["ssid"] = tail
             self.store.upsert(rec)
 
-    # ---- 4. Periodic LAN ARP Thread ----
     def _lan_loop(self):
         while self.running:
             for host in do_lan_scan():
@@ -579,7 +596,6 @@ class ScanManager:
                 if not self.running: break
                 time.sleep(0.1)
 
-    # ---- 5. Optional Sub-GHz rtl_433 Thread ----
     def _subghz_loop(self):
         proc = None
         try:
@@ -601,8 +617,7 @@ class ScanManager:
                         "band": self.subg_freq, "chan": 0, "sec": str(j.get("protocol", "")),
                         "vendor": "ISM RF", "iface": "sdr0",
                     })
-                except Exception:
-                    pass
+                except Exception: pass
         finally:
             if proc and proc.poll() is None:
                 try: proc.terminate()

@@ -1,5 +1,5 @@
-﻿#!/usr/bin/env python3
-"""Wave Hunter — Evidence-graded RF & BLE signature database."""
+#!/usr/bin/env python3
+"""Wave Hunter v1.1 — Evidence-graded RF/BLE signatures, SnitchZero tips & proximity bands."""
 
 C_CYAN   = (0, 228, 255)
 C_GREEN  = (48, 230, 132)
@@ -11,17 +11,19 @@ C_TEAL   = (44, 212, 191)
 C_PINK   = (255, 112, 184)
 C_ORANGE = (255, 138, 62)
 
-# Categories usable as Radar Layers (in addition to BIO and ALL)
+# Radar Layers (includes dedicated FLAGGED-only layer & SKIM)
 RADAR_LAYERS = [
-    ("BIO",    "BioRadar (Living)",   C_GREEN),
-    ("ALL",    "All RF Signals",      C_CYAN),
-    ("ALERTS", "All Recon Alerts",    C_RED),
-    ("ALPR",   "Flock / ALPR / Axon", C_RED),
-    ("GLASS",  "Meta Smart Glasses",  C_PINK),
-    ("CAM",    "Cameras & Hidden",    C_AMBER),
-    ("MIC",    "Mics & Listeners",    C_ORANGE),
-    ("TRACK",  "AirTags & Trackers",  C_PURPLE),
-    ("DRONE",  "Drones & RemoteID",   C_CYAN),
+    ("BIO",     "BioRadar (Living)",   C_GREEN),
+    ("FLAGGED", "Flagged Signals",     C_RED),
+    ("ALL",     "All RF Signals",      C_CYAN),
+    ("ALERTS",  "All Recon Alerts",    C_RED),
+    ("SKIM",    "Card Skimmers",       C_RED),
+    ("TRACK",   "AirTags & Trackers",  C_PURPLE),
+    ("GLASS",   "Meta Smart Glasses",  C_PINK),
+    ("ALPR",    "Flock / ALPR / Axon", C_RED),
+    ("CAM",     "Cameras & Hidden",    C_AMBER),
+    ("MIC",     "Mics & Listeners",    C_ORANGE),
+    ("DRONE",   "Drones & RemoteID",   C_CYAN),
 ]
 
 CATEGORY_COLORS = {
@@ -30,10 +32,28 @@ CATEGORY_COLORS = {
     "TRACK": C_PURPLE, "DRONE": C_CYAN, "IOT": C_TEAL,
     "WIFI": C_CYAN, "BLE": C_PURPLE, "LAN": C_GREEN,
     "SUBG": C_PINK, "LORA": C_ORANGE, "NFC": C_BLUE,
+    "FLAGGED": C_RED, "BIO": C_GREEN,
+}
+
+# SnitchZero-style practical inspection tips per category
+CATEGORY_TIPS = {
+    "SKIM":  "Pump/ATM: check card bezel, tug gently; use tap-to-pay.",
+    "TRACK": "Car: wheel wells, bumpers, under seats, bag linings.",
+    "GLASS": "Check glasses frame thickness & small LED near lens.",
+    "ALPR":  "Utility poles, road signs, patrol vehicles. Newer units silent.",
+    "AXON":  "Patrol vehicles or body-worn cameras broadcasting nearby.",
+    "CAM":   "Check clocks, vents, USB chargers, smoke detectors, outlets.",
+    "MIC":   "Check smart speakers, USB adapters, clip-on BLE recorders.",
+    "DRONE": "Scan skyline & nearby vehicles for operator/controller.",
+    "BIO":   "Hold steady to let RF baseline settle; 9 ignores self-echo.",
+    "ALL":   "Hold on chest and turn slowly in place to sweep peak bearing.",
 }
 
 # Expanded OUI (MAC prefix) Vendor Database
 OUI_VENDORS = {
+    # Skimmer / Classic BT Serial Modules (Roving Networks / Microchip / HC-05)
+    "00:06:66": "RovingNet/RN41", "00:14:03": "HC-05/Serial", "98:D3:31": "HC-05/Serial",
+    "98:D3:32": "HC-05/Serial",   "20:16:04": "HC-05/Serial", "00:18:E4": "HC-05/Serial",
     # Flock / ALPR / Law Enforcement Cameras
     "58:8E:81": "Flock/ALPR", "CC:CC:CC": "Flock/ALPR", "B4:1E:52": "Flock/ALPR",
     "70:C9:4E": "Flock/ALPR", "D4:11:D6": "Flock/ALPR", "EC:1B:BD": "Flock/ALPR",
@@ -82,7 +102,6 @@ OUI_VENDORS = {
     "50:8A:06": "Tuya IoT",   "34:CE:00": "Xiaomi",     "64:09:80": "Xiaomi",
 }
 
-# BLE Bluetooth SIG Company Identifiers (16-bit)
 BLE_COMPANY_IDS = {
     0x004C: ("Apple",          None),
     0x0075: ("Samsung",        None),
@@ -101,24 +120,26 @@ BLE_COMPANY_IDS = {
     0x0059: ("Nordic Semi",    "IOT"),
 }
 
-# BLE 16-bit Service UUIDs -> (category, label, confidence)
 BLE_SERVICE_UUIDS = {
     "FEED": ("TRACK", "Tile Tracker",       "HIGH"),
     "FE33": ("TRACK", "Chipolo Tracker",    "HIGH"),
     "FD5A": ("TRACK", "Samsung SmartTag",   "HIGH"),
     "FEAA": ("TRACK", "Google/Eddystone",   "MED"),
-    "FCF1": ("TRACK", "Google FindMy",      "HIGH"),
+    "FCF1": ("TRACK", "Google Find Hub",    "HIGH"),
+    "FE2C": ("TRACK", "Google FastPair/Hub","MED"),
     "FFFA": ("DRONE", "ASTM RemoteID",      "HIGH"),
     "1108": ("MIC",   "BT Headset/Mic",     "MED"),
     "110B": ("MIC",   "BT Audio Sink",      "LOW"),
     "111E": ("MIC",   "BT Handsfree Mic",   "MED"),
     "184E": ("MIC",   "LE Audio Stream",    "MED"),
     "1853": ("MIC",   "LE Audio Mic",       "MED"),
-    "1101": ("SKIM",  "BT Serial SPP",      "LOW"),
+    "1101": ("SKIM",  "BT Serial SPP",      "MED"),
 }
 
-# Keyword & vendor classification rules -> (category, default_conf, keywords, vendors)
 RECON_RULES = [
+    ("SKIM", "HIGH",
+     ("hc-05", "hc-06", "rn-41", "rn41", "rnbt-", "rnbt", "linvor", "spp-ca", "bt05", "jdv-", "hc05", "hc06"),
+     ("RovingNet/RN41", "HC-05/Serial")),
     ("ALPR", "HIGH",
      ("flock", "alpr", "vigilant", "motorola-lpr", "plate", "lpr-", "penguin", "fsl-", "falcon-lpr"),
      ("Flock/ALPR",)),
@@ -126,7 +147,7 @@ RECON_RULES = [
      ("axon", "taser", "body3", "body4", "fleet3", "signal-sidearm", "axon-body"),
      ("Axon Body", "Axon Dash", "Axon/Taser")),
     ("GLASS", "HIGH",
-     ("ray-ban", "rayban", "rb meta", "meta glass", "oakley meta", "spectacles", "xreal", "vuzix"),
+     ("ray-ban", "rayban", "rb meta", "meta glass", "oakley meta", "oakley", "spectacles", "xreal", "vuzix"),
      ("Meta/RayBan", "Luxottica", "Snap/Spec")),
     ("CAM", "HIGH",
      ("ring", "wyze", "arlo", "reolink", "hikvision", "dahua", "lorex", "eufy", "blink",
@@ -140,14 +161,11 @@ RECON_RULES = [
       "dictaphone", "mic-", "wireless mic", "lavalier", "zoom h", "tascam", "shure"),
      ("Sonos", "Amazon Echo", "Google Home", "Rode/Audio", "Sennheiser")),
     ("TRACK", "HIGH",
-     ("airtag", "smarttag", "tile", "chipolo", "findmy", "pebblebee", "smarttrack", "nutale", "itag"),
+     ("airtag", "smarttag", "tile", "chipolo", "findmy", "find hub", "pebblebee", "smarttrack", "nutale", "itag"),
      ()),
     ("DRONE", "HIGH",
      ("dji-", "mavic", "mini3", "mini4", "avata", "air3", "autel", "skydio", "parrot", "anafi", "rid-", "fpv", "holystone"),
      ("DJI Drone", "Autel Drone", "Skydio", "Parrot")),
-    ("SKIM", "MED",
-     ("hc-05", "hc-06", "rnbt-", "linvor", "spp-ca", "bt05", "jdv-"),
-     ()),
 ]
 
 IOT_VENDORS = {
@@ -186,6 +204,27 @@ CONF_RANK = {"": 0, "LOW": 1, "MED": 2, "HIGH": 3}
 def oui_lookup(mac):
     return OUI_VENDORS.get(mac.upper()[:8], "") if mac and len(mac) >= 8 else ""
 
+def get_tip(cat):
+    return CATEGORY_TIPS.get(cat or "ALL", CATEGORY_TIPS["ALL"])
+
+def proximity_band(dist_m, use_feet=False):
+    """SnitchZero-style proximity bands returning (label, range_str, color)."""
+    if dist_m is None:
+        return "UNKNOWN", "--", (132, 150, 174)
+    if dist_m < 1.2:
+        return "VERY CLOSE", ("< 4 ft" if use_feet else "< 1 m"), C_RED
+    if dist_m < 3.5:
+        return "NEAR", ("~4-11 ft" if use_feet else "~1-3 m"), C_AMBER
+    if dist_m < 10.5:
+        return "SAME ROOM", ("~11-35 ft" if use_feet else "~3-10 m"), C_GREEN
+    return "FAR", ("> 35 ft" if use_feet else "> 10 m"), C_CYAN
+
+def confidence_pct(conf, evidence):
+    base = {"HIGH": 78, "MED": 52, "LOW": 30}.get(conf or "", 0)
+    if not base:
+        return 0
+    return min(98, base + max(0, len(evidence or []) - 1) * 9)
+
 def is_ble_human_signature(dev):
     name = (dev.get("ssid") or "").lower()
     vend = (dev.get("vendor") or "").lower()
@@ -215,23 +254,19 @@ def classify_device(dev):
         if cat is None or CONF_RANK[new_conf] > CONF_RANK[conf]:
             cat, conf = new_cat, new_conf
 
-    # 1. Wi-Fi Remote ID Vendor IE (FA:0B:BC)
     if dev.get("remote_id"):
-        _bump("DRONE", "HIGH", "IE:RemoteID")
+        _bump("DRONE", "HIGH", "IE:RemoteID FA:0B:BC")
 
-    # 2. Apple Continuity BLE payloads (FindMy / AirTag / AirPods)
     if 0x12 in apple_types:
-        _bump("TRACK", "HIGH", "BLE:AppleFindMy")
+        _bump("TRACK", "HIGH", "Apple Find My (0x12)")
     elif 0x07 in apple_types and not cat:
-        ev.append("BLE:AirPods/Beats")
+        ev.append("Apple Audio (0x07)")
 
-    # 3. BLE Service UUIDs
     for u in uuids:
         if u in BLE_SERVICE_UUIDS:
             uc, ul, uconf = BLE_SERVICE_UUIDS[u]
-            _bump(uc, uconf, f"UUID:{ul}")
+            _bump(uc, uconf, f"Service {u}: {ul}")
 
-    # 4. BLE Company IDs
     for cid in cids:
         if cid in BLE_COMPANY_IDS:
             cname, ccat = BLE_COMPANY_IDS[cid]
@@ -239,25 +274,28 @@ def classify_device(dev):
                 vendor = cname
                 dev["vendor"] = cname
             if ccat:
-                _bump(ccat, "HIGH" if ccat in ("GLASS", "TRACK", "DRONE") else "MED", f"CID:{cname}")
+                _bump(ccat, "HIGH" if ccat in ("GLASS", "TRACK", "DRONE") else "MED", f"CID: {cname}")
 
-    # 5. Keyword & OUI Vendor rules
     for r_cat, r_conf, kws, vends in RECON_RULES:
         if vendor in vends:
-            _bump(r_cat, r_conf, f"OUI:{vendor}")
+            _bump(r_cat, r_conf, f"OUI: {vendor}")
         for kw in kws:
             if kw in name:
-                _bump(r_cat, r_conf, f"NAME:{kw}")
+                _bump(r_cat, r_conf, f"Name: {kw}")
                 break
 
-    # 6. Open TCP Ports (upgrades unknown IP cameras / Sonos / MQTT)
     for port, plbl, pcat in PORT_HINTS:
         if port in ports and pcat:
-            _bump(pcat, "HIGH" if port in (554, 8554, 37777, 1400) else "MED", f"PORT:{port}")
+            _bump(pcat, "HIGH" if port in (554, 8554, 37777, 1400) else "MED", f"Port {port}: {plbl}")
 
-    # 7. Follower alert (sustained mobile/BLE tracker presence)
-    if dev.get("follower") and not cat:
-        _bump("TRACK", "MED", "FOLLOW:>90s")
+    if dev.get("follower"):
+        fmin = max(1, int(dev.get("follow_mins", 2)))
+        fplc = max(1, int(dev.get("follow_places", 1)))
+        ftxt = f"Following {fmin}m across {fplc} places" if fplc > 1 else f"Following {fmin}m"
+        if not cat:
+            _bump("TRACK", "MED", ftxt)
+        elif ftxt not in ev:
+            ev.append(ftxt)
 
     is_iot = (cat in ("CAM", "MIC", "IOT")) or (vendor in IOT_VENDORS) or any(
         k in name for k in ("esp_", "tasmota", "shelly", "tuya", "smart", "bulb", "plug", "sensor")
@@ -269,8 +307,11 @@ def classify_device(dev):
     col = CATEGORY_COLORS.get(cat, C_CYAN)
     return cat, alert, conf, ev[:4], col, is_iot
 
-def matches_radar_layer(dev, layer):
+def matches_radar_layer(dev, layer, flagged_set=None):
     """Return True if a device belongs on the selected Radar Category Layer."""
+    if layer == "FLAGGED":
+        k = (dev.get("mac") or dev.get("ip") or "").upper()
+        return bool(flagged_set and k in flagged_set)
     if layer == "ALL":
         return True
     if layer == "ALERTS":
