@@ -1,11 +1,13 @@
-﻿#!/usr/bin/env python3
-"""Wave Hunter v1.0 — Passive Multi-Sensor RF Spectrum, Origin Radar & BioRadar Suite."""
+#!/usr/bin/env python3
+"""Wave Hunter v1.1 — Passive Multi-Sensor RF Spectrum, Origin Radar, SnitchScan & BioRadar Suite."""
 import concurrent.futures, datetime, json, os, re, shutil, signal, socket
 import subprocess, sys, threading, time, traceback
 from PIL import Image, ImageDraw
 from evdev import ecodes
 
-from signatures import RADAR_LAYERS, oui_lookup
+from signatures import (
+    RADAR_LAYERS, CATEGORY_COLORS, oui_lookup, proximity_band, get_tip,
+)
 from scanners import (
     DeviceStore, ScanManager, run_cmd, get_wifi_ifaces, get_iface_mode,
     ensure_iface_up, get_default_net, do_lan_scan,
@@ -17,18 +19,26 @@ from core import (
     F_XS, F_XS_B, F_SM, F_SM_B, F_MD, F_MD_B, F_LG_B, F_MONO,
     Framebuffer, Keypad, HardwareProbe, CompassSensor, PcapMonitor,
     free_ram, draw_loading_screen, get_iface_state, set_iface_mode,
-    check_stealth_active, fmt_dist,
+    check_stealth_active, rssi_to_dist, fmt_dist,
 )
-from spectrum import WaveSpectrum
+from spectrum import WaveSpectrum, DEV_FILTERS, KEY_CHARS
 from radar import WaveRadar
+
+SNITCH_CARDS = [
+    ("SKIM",  "SKIMMERS",      C_RED,    ("SKIM",)),
+    ("TRACK", "TRACKERS",      C_AMBER,  ("TRACK",)),
+    ("GLASS", "SMART GLASSES", C_PURPLE, ("GLASS",)),
+    ("ALPR",  "ALPR CAMERAS",  C_CYAN,   ("ALPR", "AXON")),
+]
 
 class WaveHunterApp:
     ALL_MODULES = [
         ("Spectrum",   "7/8/9",    C_CYAN,        "spectrum",   "wifi"),
         ("WaveRadar",  "M314/HUD", C_GREEN,       "radar",      "wifi"),
+        ("SnitchScan", "4-Card",   C_RED,         "snitch",     "wifi"),
+        ("Saved/Pin",  "★/Notes",  C_AMBER,       "profiles",   None),
         ("Categories", "RadarLay", C_PINK,        "categories", "wifi"),
-        ("Profiles",   "Pin/Tgt",  C_AMBER,       "profiles",   None),
-        ("Sniff",      "PCAP",     C_RED,         "sniff",      "wifi"),
+        ("Sniff",      "PCAP",     C_ORANGE,      "sniff",      "wifi"),
         ("LAN Audit",  "Ports",    C_TEAL,        "lan",        None),
         ("Shield",     "Stealth",  C_BLUE,        "shield",     None),
         ("Settings",   "m/ft/HW",  (185,205,230), "settings",   None),
@@ -46,13 +56,16 @@ class WaveHunterApp:
         self.use_feet = bool(self.cfg.get("use_feet", False))
         self.pinned = set(k.upper() for k in self.cfg.get("pinned", []))
         self.flagged = set(k.upper() for k in self.cfg.get("flagged", []))
+        self.ignored_macs = set(k.upper() for k in self.cfg.get("ignored_macs", []))
+        self.ignored_bio = set(self.cfg.get("ignored_bio", []))
         self.profiles = self.cfg.get("profiles", {})
         self.global_targets = list(self.cfg.get("global_targets", []))
         self.target_idx = 0
         self.isolated = False
+        self.rf_bearings = {}
 
         self.fb = Framebuffer()
-        draw_loading_screen(self.fb, "WAVE HUNTER v1.0", "Probing sensors & starting scanners...", 0.35)
+        draw_loading_screen(self.fb, "WAVE HUNTER v1.1", "Probing sensors & starting scanners...", 0.35)
         self.hw = HardwareProbe()
         self.compass = CompassSensor()
         self.keys = Keypad()
@@ -61,8 +74,8 @@ class WaveHunterApp:
         self.iface_idx, self.iface_mode = 0, get_iface_mode(self.ifaces[0])
         self.stealth = check_stealth_active()
 
-        # Quartermaster-grade shared parallel DeviceStore & ScanManager
         self.store = DeviceStore()
+        self.store.load_ignored(self.ignored_macs)
         self.scan_mgr = ScanManager(self.store, self.hw.caps)
         self.scan_mgr.start(enable_subg=bool(self.hw.caps.get("subghz")))
 
@@ -75,11 +88,18 @@ class WaveHunterApp:
         self.sniff_proc = self.pcap_mon = None
         self.sniff_file, self.sniff_start, self.sniff_err = "", 0.0, ""
         self.lan_mode, self.lan_list, self.port_results, self.mdns_results = 0, [], [], []
-        self.shield_idx, self.settings_idx, self.sys_data = 0, 0, {}
+        self.shield_idx, self.settings_idx, self.snitch_idx, self.sys_data = 0, 0, 0, {}
         self.prof_detail = False
+        self.prof_edit_notes = False
+        self.prof_note_buf = ""
+        self.prof_note_key = ""
 
     def _load_cfg(self):
-        d = {"show_all_tools":False,"geiger_default":False,"use_feet":False,"pinned":[],"flagged":[],"profiles":{},"global_targets":[]}
+        d = {
+            "show_all_tools": False, "geiger_default": False, "use_feet": False,
+            "pinned": [], "flagged": [], "ignored_macs": [], "ignored_bio": [],
+            "profiles": {}, "global_targets": [],
+        }
         try:
             if os.path.exists(CFG_FILE): d.update(json.load(open(CFG_FILE)))
         except Exception: pass
@@ -89,6 +109,8 @@ class WaveHunterApp:
         self.cfg["use_feet"] = self.use_feet
         self.cfg["pinned"] = sorted(self.pinned)
         self.cfg["flagged"] = sorted(self.flagged)
+        self.cfg["ignored_macs"] = sorted(self.ignored_macs)
+        self.cfg["ignored_bio"] = sorted(self.ignored_bio)
         self.cfg["profiles"] = self.profiles
         self.cfg["global_targets"] = self.global_targets[:8]
         try: json.dump(self.cfg, open(CFG_FILE, "w"), indent=2)
@@ -111,6 +133,35 @@ class WaveHunterApp:
         self.save_cfg()
         self.notify("Units: FEET (ft)" if self.use_feet else "Units: METERS (m)")
 
+    def ignore_signal(self, mac, name=""):
+        k = (mac or "").upper().strip()
+        if not k: return
+        self.ignored_macs.add(k)
+        self.store.set_ignored(k, True)
+        self.global_targets = [t for t in self.global_targets if (t.get("mac") or "").upper() != k]
+        if not self.global_targets: self.isolated = False
+        self.sync_scan_targets()
+        self.save_cfg()
+        self.notify(f"Ignored {(name or k)[:14]} (0=Rst)")
+
+    def toggle_ignore_mac(self, mac, name=""):
+        k = (mac or "").upper().strip()
+        if not k: return
+        if k in self.ignored_macs:
+            self.ignored_macs.discard(k)
+            self.store.set_ignored(k, False)
+            self.save_cfg()
+            self.notify(f"Un-ignored {(name or k)[:14]}")
+        else:
+            self.ignore_signal(k, name)
+
+    def restore_ignored(self):
+        self.ignored_macs.clear()
+        self.ignored_bio.clear()
+        self.store.clear_ignored()
+        self.save_cfg()
+        self.notify("Restored all ignored signals")
+
     def _make_target_dict(self, dev):
         mac = (dev.get("mac") or dev.get("ip") or "").upper()
         stored = self.store.get(mac) or dev
@@ -124,11 +175,14 @@ class WaveHunterApp:
             "chan": int(stored.get("chan") or dev.get("chan") or 0),
             "sec": stored.get("sec", dev.get("sec", "")),
             "vendor": stored.get("vendor") or dev.get("vendor") or oui_lookup(mac),
+            "category": stored.get("category") or dev.get("category") or dev.get("cls", "RF"),
             "cls": stored.get("cls") or dev.get("cls", "RF"),
             "dbm": stored.get("dbm", dev.get("dbm")),
             "ports": list(stored.get("ports") or dev.get("ports") or []),
             "guess": stored.get("guess") or dev.get("guess", ""),
             "evidence": list(stored.get("evidence") or dev.get("evidence") or []),
+            "confidence": stored.get("confidence", dev.get("confidence", "")),
+            "conf_pct": stored.get("conf_pct", dev.get("conf_pct", 0)),
         }
 
     def toggle_target(self, dev):
@@ -138,12 +192,10 @@ class WaveHunterApp:
         idx = next((i for i, t in enumerate(self.global_targets) if (t.get("mac") or "").upper() == mac), -1)
         if idx >= 0:
             self.global_targets.pop(idx)
-            if not self.global_targets:
-                self.isolated = False
+            if not self.global_targets: self.isolated = False
             self.sync_scan_targets(); self.save_cfg()
             self.notify(f"Target removed ({len(self.global_targets)} left)")
         else:
-            self.flagged.add(mac)
             td = self._make_target_dict(dev)
             self.global_targets.append(td)
             self.target_idx = len(self.global_targets) - 1
@@ -151,18 +203,25 @@ class WaveHunterApp:
             self.sync_scan_targets(); self.save_cfg()
             self.notify(f"ISO LOCK #{len(self.global_targets)}: {td['name'][:12]}")
 
+    def set_single_target(self, dev):
+        if not dev: return
+        td = self._make_target_dict(dev)
+        self.global_targets = [td]
+        self.target_idx = 0
+        self.isolated = True
+        self.sync_scan_targets(); self.save_cfg()
+
     def toggle_flag(self, dev):
         if not dev: self.notify("No signal selected"); return
         k = (dev.get("mac") or dev.get("ip") or "").upper()
         if not k: return
         if k in self.flagged:
             self.flagged.remove(k)
-            self.global_targets = [t for t in self.global_targets if (t.get("mac") or "").upper() != k]
-            if not self.global_targets: self.isolated = False
-            self.sync_scan_targets(); self.save_cfg()
+            self.save_cfg()
             self.notify(f"Unflagged: {(dev.get('ssid') or dev.get('name') or k)[:14]}")
         else:
-            self.flagged.add(k); self.save_cfg()
+            self.flagged.add(k)
+            self.save_cfg()
             self.notify(f"Flagged: {(dev.get('ssid') or dev.get('name') or k)[:14]}")
 
     def toggle_pin(self, dev):
@@ -170,22 +229,37 @@ class WaveHunterApp:
         k = (dev.get("mac") or dev.get("ip") or "").upper()
         if not k: return
         if k in self.pinned:
-            self.pinned.remove(k); self.save_cfg(); self.notify("Unpinned")
+            self.pinned.remove(k)
+            self.profiles.pop(k, None)
+            self.save_cfg(); self.notify("Removed from Saved")
         else:
             td = self._make_target_dict(dev)
             self.save_profile({
                 "id": td["name"][:12], "name": td["name"], "mac": td["mac"], "source": "Spectrum",
                 "type": td["type"], "freq": td["freq"], "band": td["band"], "chan": td["chan"],
-                "vendor": td["vendor"], "dbm": td["dbm"], "evidence": td["evidence"], "bt_devs": [],
+                "vendor": td["vendor"], "category": td["category"], "dbm": td["dbm"],
+                "evidence": td["evidence"], "bt_devs": [],
             })
 
     def save_profile(self, prof):
         k = (prof.get("mac") or prof.get("id") or "").upper()
         if not k: return
+        prev = self.profiles.get(k, {})
+        prof.setdefault("starred", prev.get("starred", False))
+        prof.setdefault("notes", prev.get("notes", ""))
         self.pinned.add(k)
         self.profiles[k] = prof
         self.save_cfg()
-        self.notify(f"Saved Profile: {prof.get('name', k)[:14]}")
+        self.notify(f"Saved: {prof.get('name', k)[:16]}")
+
+    def _sorted_profiles(self):
+        items = list(self.profiles.items())
+        items.sort(key=lambda kv: (
+            0 if kv[1].get("starred") else 1,
+            0 if kv[0].upper() in self.flagged else 1,
+            (kv[1].get("name") or kv[0]).lower(),
+        ))
+        return items
 
     @property
     def iface(self): return self.ifaces[self.iface_idx % len(self.ifaces)]
@@ -220,12 +294,19 @@ class WaveHunterApp:
         self.save_cfg()
         free_ram()
 
-    def open_screen(self, target, radar_layer=None, spec_pane=7):
+    def open_screen(self, target, radar_layer=None, spec_pane=7, dev_filter_code=None, hunt_view=None):
         self.unload_views()
-        self.screen, self.list_idx, self.prof_detail, self.dirty = target, 0, False, True
+        self.screen, self.list_idx, self.prof_detail, self.prof_edit_notes, self.dirty = target, 0, False, False, True
         if target == "spectrum":
             self.spec_mod = WaveSpectrum(self)
             self.spec_mod.pane = spec_pane
+            if dev_filter_code:
+                for idx, (fc, _) in enumerate(DEV_FILTERS):
+                    if fc == dev_filter_code:
+                        self.spec_mod.dev_filter = idx
+                        break
+            if hunt_view is not None:
+                self.spec_mod.hunt_view = hunt_view
             self.spec_mod.start()
         elif target == "radar":
             self.radar_mod = WaveRadar(self)
@@ -239,8 +320,8 @@ class WaveHunterApp:
     def jump_to_radar(self, layer_code=None):
         self.open_screen("radar", radar_layer=layer_code)
 
-    def jump_to_hunt(self):
-        self.open_screen("spectrum", spec_pane=9)
+    def jump_to_hunt(self, hunt_view=None):
+        self.open_screen("spectrum", spec_pane=9, hunt_view=hunt_view)
 
     def toggle_monitor_iface(self, target_if=None):
         iface = target_if or self.iface
@@ -344,6 +425,13 @@ class WaveHunterApp:
             ifs.append((ifn, m.group(1) if m else get_iface_state(ifn), get_iface_mode(ifn) if ifn.startswith("wl") else "NET"))
         self.sys_data = {"temp":temp,"mem_used":max(0,mt-ma),"mem_tot":max(1,mt),"batt":batt,"ifaces":ifs[:3]}; self.dirty = True
 
+    def _snitch_hits(self, cats):
+        snap = self.store.snapshot(max_age=90.0)
+        hits = [d for d in snap if not d.get("ignored") and (d.get("category") in cats)]
+        hits.sort(key=lambda d: (0 if d.get("follower") else 1, -(d["dbm"] if d.get("dbm") is not None else -105)))
+        return hits
+
+    # ==================== DRAWING ====================
     def draw_header(self, d, title, pill=None):
         d.rectangle((0,0,W,20), fill=C_BAR); d.line((0,20,W,20), fill=C_BORDER)
         d.text((6,4), title[:24], fill=C_CYAN, font=F_MD_B)
@@ -378,15 +466,36 @@ class WaveHunterApp:
         d.text((14,y+4), str(top)[:34], fill=col if sel else C_TEXT, font=F_SM_B)
         d.text((14,y+16), str(bot)[:42], fill=C_MUTED, font=F_MONO)
 
+    def _draw_saved_row(self, d, kv, y, sel):
+        k, p = kv
+        mac = k.upper()
+        star = bool(p.get("starred"))
+        flg = mac in self.flagged
+        ign = mac in self.ignored_macs
+        is_tgt = any((t.get("mac") or "").upper() == mac for t in self.global_targets)
+        bc = C_RED if (is_tgt or flg) else (C_AMBER if star else (C_MUTED if ign else C_CYAN))
+        tag = "TGT" if is_tgt else ("FLAG" if flg else ("IGN" if ign else (p.get("category") or p.get("type","PIN"))[:4]))
+        d.rounded_rectangle((10,y+3,46,y+15), radius=2, fill=bc)
+        d.text((13,y+4), tag[:4], fill=C_BG, font=F_XS_B)
+        sub_flags = ("★" if star else "") + ("F" if flg else "") + ("I" if ign else "")
+        if sub_flags: d.text((13,y+15), sub_flags, fill=C_AMBER if star else C_RED, font=F_XS_B)
+        title = ("★ " if star else "") + (p.get("name") or mac)
+        d.text((52,y+2), title[:22], fill=C_AMBER if star else (C_TEXT if not ign else C_MUTED), font=F_SM_B if sel else F_SM)
+        note = p.get("notes", "").strip()
+        sub = f"Note: {note}" if note else f"{mac} {p.get('vendor','')[:10]}"
+        d.text((52,y+15), sub[:34], fill=C_CYAN if note else C_MUTED, font=F_MONO)
+
     def _icon(self, d, k, cx, cy, col):
         if k == "spectrum":
             for i, bh in enumerate((6,14,17,9,13)): d.rectangle((cx-10+i*5, cy+8-bh, cx-7+i*5, cy+8), fill=col)
         elif k == "radar":
             d.pieslice((cx-10,cy-6,cx+10,cy+14), 210, 330, outline=col, width=2); d.ellipse((cx-2,cy-1,cx+2,cy+3), fill=C_ALIEN_HI)
+        elif k == "snitch":
+            d.polygon([(cx,cy-8),(cx+9,cy+7),(cx-9,cy+7)], outline=col, width=2); d.line((cx,cy-3,cx,cy+2), fill=col, width=2); d.point((cx,cy+5), fill=col)
         elif k == "categories":
             d.ellipse((cx-8,cy-8,cx+8,cy+8), outline=col, width=2); d.line((cx-8,cy,cx+8,cy), fill=col); d.line((cx,cy-8,cx,cy+8), fill=col)
         elif k == "profiles":
-            d.ellipse((cx-5,cy-7,cx+5,cy+1), outline=col, width=2); d.arc((cx-9,cy+1,cx+9,cy+12), 180, 360, fill=col, width=2)
+            d.polygon([(cx,cy-8),(cx+3,cy-2),(cx+9,cy-1),(cx+4,cy+3),(cx+6,cy+9),(cx,cy+6),(cx-6,cy+9),(cx-4,cy+3),(cx-9,cy-1),(cx-3,cy-2)], outline=col)
         elif k == "sniff":
             d.ellipse((cx-7,cy-7,cx+7,cy+7), outline=col, width=2); d.ellipse((cx-3,cy-3,cx+3,cy+3), fill=C_RED if self.sniff_proc else col)
         elif k == "shield":
@@ -405,7 +514,7 @@ class WaveHunterApp:
         elif self.screen == "home":
             mods = self.visible_modules(); self.grid_idx = min(self.grid_idx, max(0, len(mods)-1))
             pg, pgs = self.grid_idx // 9, max(1, (len(mods)+8)//9)
-            self.draw_header(d, f"WAVE HUNTER [{pg+1}/{pgs}]")
+            self.draw_header(d, f"WAVE HUNTER v1.1 [{pg+1}/{pgs}]")
             for sl, (ttl, sub, col, k, req) in enumerate(mods[pg*9:(pg+1)*9]):
                 idx = pg*9 + sl; r, c = divmod(sl, 3); x1, y1 = 8+c*103, 24+r*45
                 sel = (idx == self.grid_idx); ok = (req is None or self.hw.caps.get(req, False)); ec = col if ok else C_MUTED
@@ -415,39 +524,90 @@ class WaveHunterApp:
                 d.text((x1+33,y1+22), st[:10], fill=ec if sel else C_MUTED, font=F_XS)
             self.draw_footer(d, [("ZCXF","Nav"),("ENT","Open"),("U","m/ft"),("ESC","Exit")])
 
+        elif self.screen == "snitch":
+            self.draw_header(d, "SNITCHSCAN MONITOR", pill=(f"BLE+WIFI | {'FT' if self.use_feet else 'M'}", C_GREEN))
+            total_alerts = 0
+            for idx, (code, label, col, cats) in enumerate(SNITCH_CARDS):
+                r, c = divmod(idx, 2)
+                x1, y1 = 6 + c * 156, 24 + r * 58
+                x2, y2 = x1 + 150, y1 + 53
+                sel = (idx == self.snitch_idx)
+                hits = self._snitch_hits(cats)
+                total_alerts += len(hits)
+                has_follow = any(h.get("follower") for h in hits)
+                border = C_CYAN if sel else (col if hits else C_BORDER)
+                d.rounded_rectangle((x1, y1, x2, y2), radius=5, fill=C_CARD_SEL if sel else C_CARD, outline=border, width=2 if sel else 1)
+                d.ellipse((x1+7, y1+7, x1+12, y1+12), fill=col)
+                d.text((x1+16, y1+5), f"{label} ({len(hits)})" if hits else label, fill=col, font=F_XS_B)
+                if hits:
+                    top = hits[0]
+                    dist = rssi_to_dist(top.get("dbm"), tx_power=-52.0 if top.get("type")=="BLE" else -45.0)
+                    pband, _, _ = proximity_band(dist, self.use_feet)
+                    st_lbl = "FOLLOWING" if has_follow else ("POSSIBLE" if top.get("confidence") == "MED" else "ALERT")
+                    d.text((x1+8, y1+19), st_lbl, fill=C_RED if (has_follow or code in ("SKIM","ALPR")) else col, font=F_MD_B)
+                    d.text((x1+8, y1+36), f"{(top.get('ssid') or top['mac'])[:13]} {pband[:6]}", fill=C_TEXT, font=F_XS)
+                else:
+                    d.text((x1+8, y1+19), "CLEAR", fill=C_GREEN, font=F_MD_B)
+                    d.text((x1+8, y1+36), "nothing nearby", fill=C_MUTED, font=F_XS)
+            d.text((8, 141), f"{self.store.count()} signals nearby · {total_alerts} alerts · auto scan", fill=C_MUTED, font=F_XS)
+            self.draw_footer(d, [("ENT","List"),("H","Sweep"),("J","Radar"),("4","Flg"),("L","All")])
+
         elif self.screen == "categories":
             self.draw_header(d, "RADAR CATEGORY LAYERS")
-            snap = self.store.snapshot(max_age=60.0)
+            snap = self.store.snapshot(max_age=90.0)
             rows = []
             for code, name, col in RADAR_LAYERS:
                 if code == "BIO": cnt_s = "LIVE"
+                elif code == "FLAGGED": cnt_s = f"{len(self.flagged)} flagged"
                 elif code == "ALL": cnt_s = f"{len(snap)} sigs"
-                elif code == "ALERTS": cnt_s = f"{sum(1 for x in snap if x.get('alert'))} hits"
-                elif code == "ALPR": cnt_s = f"{sum(1 for x in snap if x.get('category') in ('ALPR','AXON'))} hits"
-                else: cnt_s = f"{sum(1 for x in snap if x.get('category') == code)} hits"
+                elif code == "ALERTS": cnt_s = f"{sum(1 for x in snap if x.get('alert') and not x.get('ignored'))} hits"
+                elif code == "ALPR": cnt_s = f"{sum(1 for x in snap if x.get('category') in ('ALPR','AXON') and not x.get('ignored'))} hits"
+                else: cnt_s = f"{sum(1 for x in snap if x.get('category') == code and not x.get('ignored'))} hits"
                 rows.append((code, name, col, cnt_s))
             self.draw_list(d, rows, lambda dd, it, y, s: self._draw_pair(dd, f"[{it[0]}] {it[1]}", f"Active: {it[3]}  — ENTER to hunt on Radar", it[2], y, s))
             self.draw_footer(d, [("F/X","Pick"),("ENT","Open Radar"),("U","m/ft"),("ESC","Back")])
 
         elif self.screen == "profiles":
-            profs = list(self.profiles.values())
-            self.draw_header(d, f"SAVED PROFILES ({len(profs)})")
-            if not profs:
-                d.text((34,66), "No pinned profiles yet.", fill=C_TEXT, font=F_MD_B)
-                d.text((34,86), "Press 5/P in Spectrum or Radar", fill=C_MUTED, font=F_SM)
+            profs = self._sorted_profiles()
+            self.draw_header(d, f"SAVED SIGNALS ({len(profs)})", pill=(f"★{sum(1 for _,p in profs if p.get('starred'))} FLG:{len(self.flagged)}", C_AMBER))
+            if self.prof_edit_notes:
+                p = self.profiles.get(self.prof_note_key, {})
+                d.rounded_rectangle((8, 26, W-8, H-22), radius=7, fill=C_BAR, outline=C_AMBER, width=2)
+                d.text((16, 33), f"EDIT DETAILS: {(p.get('name') or self.prof_note_key)[:20]}", fill=C_AMBER, font=F_SM_B)
+                d.text((16, 48), f"MAC: {self.prof_note_key}", fill=C_MUTED, font=F_MONO)
+                d.rounded_rectangle((14, 66, W-14, 118), radius=5, fill=C_CARD_SEL, outline=C_CYAN)
+                buf = self.prof_note_buf + "_"
+                d.text((20, 72), buf[:34], fill=C_TEXT, font=F_SM_B)
+                if len(buf) > 34: d.text((20, 88), buf[34:68], fill=C_TEXT, font=F_SM_B)
+                if len(buf) > 68: d.text((20, 104), buf[68:102], fill=C_TEXT, font=F_SM_B)
+                d.text((16, 124), "Type note on keyboard — ENTER saves", fill=C_MUTED, font=F_XS)
+                self.draw_footer(d, [("ENT","Save"),("BKSP","Del"),("ESC","Cancel")])
+            elif not profs:
+                d.text((34,64), "No saved signals yet.", fill=C_TEXT, font=F_MD_B)
+                d.text((34,84), "Press 5 (Pin) in Spectrum or Radar", fill=C_MUTED, font=F_SM)
+                d.text((34,98), "to save, star, add notes & ignore.", fill=C_CYAN, font=F_SM)
+                self.draw_footer(d, [("ESC","Back")])
             elif self.prof_detail:
-                p = profs[self.list_idx % len(profs)]
-                d.rounded_rectangle((8,23,W-8,H-21), radius=7, fill=C_CARD, outline=C_AMBER, width=2)
-                d.text((14,28), f"{p.get('id','')} — {p.get('name','')[:14]} [{p.get('source','')}]", fill=C_AMBER, font=F_SM_B)
-                d.text((14,44), f"MAC:{p.get('mac','')[:17]}  DIST:~{fmt_dist(p.get('dist'), self.use_feet)}", fill=C_CYAN, font=F_XS_B)
-                d.text((14,58), f"EVIDENCE: {', '.join(p.get('evidence') or [])[:32] or 'Pinned'}", fill=C_GREEN, font=F_XS_B)
-                d.text((14,74), "ATTACHED BLE / DETAILS:", fill=C_MUTED, font=F_XS_B)
-                bts = p.get("bt_devs", [])
-                if not bts: d.text((14,88), f"Vendor: {p.get('vendor','') or 'Unknown'}  Ch:{p.get('chan',0)}", fill=C_MUTED, font=F_MONO)
-                for i, b in enumerate(bts[:3]): d.text((14,88+i*14), f"- {b.get('name','')[:12]} {b.get('mac','')}", fill=C_TEXT, font=F_MONO)
+                k, p = profs[self.list_idx % len(profs)]
+                mac = k.upper()
+                star = bool(p.get("starred"))
+                flg = mac in self.flagged
+                ign = mac in self.ignored_macs
+                d.rounded_rectangle((8,23,W-8,H-21), radius=7, fill=C_CARD, outline=C_AMBER if star else C_CYAN, width=2)
+                d.text((14,27), f"{'★ ' if star else ''}{p.get('name','')[:18]} [{p.get('source','')}]", fill=C_AMBER if star else C_CYAN, font=F_SM_B)
+                badges = f"FLAG:{'Y' if flg else 'N'}  IGN:{'Y' if ign else 'N'}  DIST:{fmt_dist(p.get('dist'), self.use_feet)}"
+                d.text((14,42), badges, fill=C_RED if flg else C_GREEN, font=F_XS_B)
+                d.text((14,56), f"MAC:{mac}  {p.get('vendor','')[:11]}", fill=C_TEXT, font=F_MONO)
+                d.text((14,70), f"EVIDENCE: {', '.join(p.get('evidence') or [])[:34] or 'Saved manually'}", fill=C_MUTED, font=F_XS)
+                d.rounded_rectangle((14,86,W-14,136), radius=4, fill=(10,16,24), outline=C_BORDER)
+                note = p.get("notes", "").strip() or "(No details yet — press E to add notes)"
+                d.text((18,90), "DETAILS / NOTES:", fill=C_AMBER, font=F_XS_B)
+                d.text((18,103), note[:42], fill=C_TEXT if p.get("notes") else C_MUTED, font=F_XS)
+                if len(note) > 42: d.text((18,116), note[42:84], fill=C_TEXT, font=F_XS)
+                self.draw_footer(d, [("S","Star"),("E","Note"),("4","Flg"),("6","Tgt"),("9","Ign"),("H","Hnt")])
             else:
-                self.draw_list(d, profs, lambda dd, it, y, s: self._draw_pair(dd, f"{it.get('name','')[:16]} ({it.get('source','')})", f"{it.get('mac','')} {it.get('vendor','')[:10]}", C_AMBER, y, s))
-            self.draw_footer(d, [("ENT","Lock+Rdr"),("I","Detail"),("D","Del"),("ESC","Back")])
+                self.draw_list(d, profs, self._draw_saved_row, top_y=24, visible=4, row_h=28)
+                self.draw_footer(d, [("S","Star"),("E","Note"),("4","Flg"),("6","Tgt"),("9","Ign"),("I","Dtl"),("D","Del")])
 
         elif self.screen == "sniff":
             self.draw_header(d, "PACKET SNIFFER")
@@ -519,9 +679,9 @@ class WaveHunterApp:
             d.rounded_rectangle((230,25,W-8,68), radius=6, fill=C_CARD, outline=C_BORDER)
             d.text((236,30), "BATTERY", fill=C_MUTED, font=F_XS_B); d.text((236,44), f"{batt}%" if batt is not None else "USB", fill=C_GREEN, font=F_LG_B)
             d.rounded_rectangle((8,74,W-8,H-23), radius=6, fill=C_CARD, outline=C_BORDER)
-            d.text((14,79), f"IFACES ({self.hw.band_label()})  SIGS:{self.store.count()}", fill=C_MUTED, font=F_XS_B)
+            d.text((14,79), f"IFACES ({self.hw.band_label()})  SIGS:{self.store.count()} IGN:{len(self.ignored_macs)}", fill=C_MUTED, font=F_XS_B)
             for i, (ifn, ip, md) in enumerate(s.get("ifaces",[])): d.text((14,94+i*16), f"{ifn:<10} {ip:<15} {md}", fill=C_TEXT, font=F_MONO)
-            self.draw_footer(d, [("R","Refresh"),("1","Iface"),("ESC","Back")])
+            self.draw_footer(d, [("R","Refresh"),("1","Iface"),("0","RstIgn"),("ESC","Back")])
 
         else:
             self.draw_header(d, self.screen.upper())
@@ -550,11 +710,30 @@ class WaveHunterApp:
             elif back: self.running = False
             self.dirty = True; return
 
+        # Text-entry intercepts (Dev Search & Saved Notes Editor)
         if self.screen == "spectrum" and self.spec_mod and self.spec_mod.search_mode:
             if code == ecodes.KEY_BACKSPACE and val == 1:
                 self.spec_mod.search_query = self.spec_mod.search_query[:-1]; self.dirty = True; return
             if code == ecodes.KEY_ESC and val == 1:
                 self.spec_mod.search_query = ""; self.spec_mod.search_mode = False; self.dirty = True; return
+
+        if self.screen == "profiles" and self.prof_edit_notes:
+            if code == ecodes.KEY_BACKSPACE and val == 1:
+                self.prof_note_buf = self.prof_note_buf[:-1]
+            elif code == ecodes.KEY_ESC and val == 1:
+                self.prof_edit_notes = False; self.notify("Edit cancelled")
+            elif code in (ecodes.KEY_ENTER, ecodes.KEY_KPENTER) and val == 1:
+                if self.prof_note_key in self.profiles:
+                    self.profiles[self.prof_note_key]["notes"] = self.prof_note_buf.strip()
+                    self.save_cfg(); self.notify("Details saved")
+                self.prof_edit_notes = False
+            elif val == 1 and code in KEY_CHARS and len(self.prof_note_buf) < 96:
+                self.prof_note_buf += KEY_CHARS[code]
+            elif val == 1 and code == ecodes.KEY_COMMA and len(self.prof_note_buf) < 96:
+                self.prof_note_buf += ","
+            elif val == 1 and code == ecodes.KEY_SLASH and len(self.prof_note_buf) < 96:
+                self.prof_note_buf += "/"
+            self.dirty = True; return
 
         if self.screen == "radar" and self.radar_mod and back:
             if self.radar_mod.cal_mode: self.radar_mod.cal_mode = False; self.dirty = True; return
@@ -575,29 +754,71 @@ class WaveHunterApp:
         if val == 1 and code == ecodes.KEY_U:
             self.toggle_units(); self.dirty = True; return
 
-        if val == 1 and code in (ecodes.KEY_1, ecodes.KEY_I) and self.screen not in ("profiles",):
+        if val == 1 and code == ecodes.KEY_1 and self.screen not in ("profiles", "snitch"):
             self.ifaces = get_wifi_ifaces(); self.iface_idx = (self.iface_idx + 1) % len(self.ifaces)
             self.iface_mode = get_iface_mode(self.iface); self.notify(f"IF: {self.iface} ({self.iface_mode})")
+        elif self.screen == "snitch":
+            if left or right: self.snitch_idx ^= 1
+            elif up or down: self.snitch_idx ^= 2
+            elif val == 1 and code == ecodes.KEY_L:
+                self.isolated = False; self.sync_scan_targets()
+                self.open_screen("spectrum", spec_pane=8, dev_filter_code="ALERTS")
+            elif ok:
+                code_cat = SNITCH_CARDS[self.snitch_idx][0]
+                self.isolated = False; self.sync_scan_targets()
+                self.open_screen("spectrum", spec_pane=8, dev_filter_code=code_cat)
+            elif val == 1 and code == ecodes.KEY_J:
+                code_cat = SNITCH_CARDS[self.snitch_idx][0]
+                self.isolated = False; self.sync_scan_targets()
+                self.open_screen("radar", radar_layer=code_cat)
+            elif val == 1 and code == ecodes.KEY_H:
+                hits = self._snitch_hits(SNITCH_CARDS[self.snitch_idx][3])
+                if hits:
+                    self.set_single_target(hits[0])
+                    self.jump_to_hunt(hunt_view=1)
+                else:
+                    self.notify("No active hit in this category")
+            elif val == 1 and code == ecodes.KEY_4:
+                hits = self._snitch_hits(SNITCH_CARDS[self.snitch_idx][3])
+                if hits: self.toggle_flag(hits[0])
+                else: self.notify("No hit to flag")
         elif self.screen == "categories":
             if up: self.list_idx = (self.list_idx - 1) % len(RADAR_LAYERS)
             elif down: self.list_idx = (self.list_idx + 1) % len(RADAR_LAYERS)
             elif ok:
-                self.isolated = False
-                self.sync_scan_targets()
+                self.isolated = False; self.sync_scan_targets()
                 self.open_screen("radar", radar_layer=RADAR_LAYERS[self.list_idx][0])
         elif self.screen == "profiles":
-            profs = list(self.profiles.items())
+            profs = self._sorted_profiles()
             if up and profs: self.list_idx = (self.list_idx - 1) % len(profs)
             elif down and profs: self.list_idx = (self.list_idx + 1) % len(profs)
-            elif val == 1 and code == ecodes.KEY_I and profs: self.prof_detail = not self.prof_detail
-            elif val == 1 and code == ecodes.KEY_D and profs:
-                k, _ = profs[self.list_idx % len(profs)]
-                self.profiles.pop(k, None); self.pinned.discard(k); self.save_cfg(); self.notify("Deleted profile")
-            elif ok and profs:
-                _, p = profs[self.list_idx % len(profs)]
-                self.global_targets = [self._make_target_dict(p)]
-                self.target_idx = 0; self.isolated = True; self.sync_scan_targets(); self.save_cfg()
-                self.open_screen("radar", radar_layer="ALL")
+            elif profs:
+                k, p = profs[self.list_idx % len(profs)]
+                if val == 1 and code == ecodes.KEY_I:
+                    self.prof_detail = not self.prof_detail
+                elif val == 1 and code == ecodes.KEY_S:
+                    p["starred"] = not bool(p.get("starred"))
+                    self.save_cfg()
+                    self.notify(f"{'Starred ★' if p['starred'] else 'Unstarred'}: {p.get('name', k)[:14]}")
+                elif val == 1 and code == ecodes.KEY_E:
+                    self.prof_note_key = k
+                    self.prof_note_buf = p.get("notes", "")
+                    self.prof_edit_notes = True
+                elif val == 1 and code == ecodes.KEY_4:
+                    self.toggle_flag(p)
+                elif val == 1 and code == ecodes.KEY_6:
+                    self.toggle_target(p)
+                elif val == 1 and code == ecodes.KEY_9:
+                    self.toggle_ignore_mac(k, p.get("name", ""))
+                elif val == 1 and code == ecodes.KEY_H:
+                    self.set_single_target(p); self.jump_to_hunt(hunt_view=0)
+                elif val == 1 and code == ecodes.KEY_J:
+                    self.set_single_target(p); self.open_screen("radar", radar_layer="ALL")
+                elif val == 1 and code == ecodes.KEY_D:
+                    self.profiles.pop(k, None); self.pinned.discard(k.upper()); self.save_cfg()
+                    self.prof_detail = False; self.notify("Deleted from Saved")
+                elif ok:
+                    self.set_single_target(p); self.open_screen("radar", radar_layer="ALL")
         elif self.screen == "sniff":
             if ok: self.toggle_sniff()
             elif val == 1 and code == ecodes.KEY_M: self.start_worker("Switching mode...", self.toggle_monitor_iface)
@@ -628,7 +849,9 @@ class WaveHunterApp:
                     self.cfg["geiger_default"] = not self.cfg.get("geiger_default", False); self.save_cfg()
                     self.notify(f"Geiger: {'ON' if self.cfg['geiger_default'] else 'OFF'}")
                 elif self.settings_idx == 3: self.start_worker("Probing hardware...", self._reprobe_hw)
-        elif self.screen == "system" and val == 1 and code == ecodes.KEY_R: self.refresh_system(); self.notify("Refreshed")
+        elif self.screen == "system":
+            if val == 1 and code == ecodes.KEY_R: self.refresh_system(); self.notify("Refreshed")
+            elif val == 1 and code == ecodes.KEY_0: self.restore_ignored()
         self.dirty = True
 
     def _reprobe_hw(self):
@@ -647,7 +870,7 @@ class WaveHunterApp:
                     self.spec_mod.tick()
                     last_spec = now
                     self.dirty = True
-                if self.busy or (self.screen == "sniff" and self.sniff_proc) or (now - last_tick > 1.0):
+                if self.busy or (self.screen == "sniff" and self.sniff_proc) or (self.screen == "snitch" and now - last_tick > 0.5) or (now - last_tick > 1.0):
                     self.dirty = True; last_tick = now
                     if self.screen == "system": self.refresh_system()
                 if self.dirty: self.render()

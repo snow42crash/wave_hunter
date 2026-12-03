@@ -1,7 +1,7 @@
 param(
     [string]$PiUser  = "snow_42_crash",
     [string]$PiHost  = "SnowCrash",
-    [string]$Version = "1.0.1"
+    [string]$Version = "1.1.0"
 )
 $ErrorActionPreference = "Stop"
 $SrcDir    = Join-Path $PSScriptRoot "src\wave_hunter"
