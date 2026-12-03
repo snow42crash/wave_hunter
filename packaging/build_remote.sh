@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -e
 
 VERSION="__VERSION__"
@@ -15,33 +15,61 @@ exec sudo /usr/bin/python3 /usr/lib/wave-hunter/main.py "$@"
 SH
 chmod 755 "$PKG/usr/local/bin/wave-hunter"
 
-# Clone existing CardputerZero APPLaunch manifest layout from kali-v7, renamed to Wave Hunter
-if [ -d "$HOME/kali-v7/pkg/usr/share" ]; then
-  mkdir -p "$PKG/usr/share"
-  cp -a "$HOME/kali-v7/pkg/usr/share/." "$PKG/usr/share/"
-  find "$PKG/usr/share" -type f ! -name '*.png' ! -name '*.jpg' ! -name '*.ico' -exec sed -i \
-    -e 's/Kali Deck Pro/Wave Hunter/g' \
-    -e 's/Kali Deck/Wave Hunter/g' \
-    -e 's/Kali Arsenal/Wave Hunter/g' \
-    -e 's|/usr/local/bin/kali-arsenal-cp0|/usr/local/bin/wave-hunter|g' \
-    -e 's|/usr/bin/kali-arsenal-cp0|/usr/local/bin/wave-hunter|g' \
-    -e 's|/usr/local/bin/kali-deck|/usr/local/bin/wave-hunter|g' \
-    -e 's|/usr/lib/kali-deck/main.py|/usr/lib/wave-hunter/main.py|g' \
-    -e 's/kali-arsenal-cp0/wave-hunter/g' \
-    -e 's/kali-deck/wave-hunter/g' {} +
+# Clone APPLaunch manifest, icon & sudoers from existing installed package
+SRC_PKG=""
+if dpkg -s wave-hunter >/dev/null 2>&1; then
+  SRC_PKG="wave-hunter"
+elif dpkg -s kali-arsenal-cp0 >/dev/null 2>&1; then
+  SRC_PKG="kali-arsenal-cp0"
+fi
 
-  while IFS= read -r f; do
-    newf="$(echo "$f" | sed 's/kali-arsenal-cp0/wave-hunter/g; s/kali-deck/wave-hunter/g; s/kali/wave/g')"
-    if [ "$f" != "$newf" ]; then
-      mv "$f" "$newf" 2>/dev/null || true
-    fi
-  done < <(find "$PKG/usr/share" -depth -name '*kali*')
+if [ -n "$SRC_PKG" ]; then
+  echo "Cloning launcher & system files from installed package: $SRC_PKG"
+  while IFS= read -r p; do
+    [ -f "$p" ] || continue
+    case "$p" in
+      /usr/lib/kali-deck/*|/usr/lib/wave-hunter/*|/usr/local/bin/kali-deck|/usr/local/bin/wave-hunter|/usr/share/doc/*)
+        continue ;;
+    esac
+    dest="$(echo "$p" | sed \
+      -e 's/kali-arsenal-cp0/wave-hunter/g' \
+      -e 's/kali-deck/wave-hunter/g' \
+      -e 's/kali_deck/wave_hunter/g' \
+      -e 's/KaliDeck/WaveHunter/g')"
+    mkdir -p "$PKG$(dirname "$dest")"
+    cp -a "$p" "$PKG$dest"
 
-  # Render crisp Wave Hunter radar icon over any copied PNG icon
-  python3 - <<'PY'
+    # Rewrite text files (manifests, desktop entries, wrappers, sudoers)
+    case "$dest" in
+      *.png|*.jpg|*.jpeg|*.ico|*.bin|*.pyc) ;;
+      *)
+        if grep -Iq . "$PKG$dest" 2>/dev/null; then
+          sed -i \
+            -e 's/Kali Deck Pro/Wave Hunter/g' \
+            -e 's/Kali Deck/Wave Hunter/g' \
+            -e 's/Kali Arsenal/Wave Hunter/g' \
+            -e 's|/usr/local/bin/kali-arsenal-cp0|/usr/local/bin/wave-hunter|g' \
+            -e 's|/usr/bin/kali-arsenal-cp0|/usr/local/bin/wave-hunter|g' \
+            -e 's|/usr/local/bin/kali-deck|/usr/local/bin/wave-hunter|g' \
+            -e 's|/usr/lib/kali-deck/main.py|/usr/lib/wave-hunter/main.py|g' \
+            -e 's|/usr/lib/kali-deck|/usr/lib/wave-hunter|g' \
+            -e 's/kali-arsenal-cp0/wave-hunter/g' \
+            -e 's/kali-deck/wave-hunter/g' "$PKG$dest"
+        fi
+        ;;
+    esac
+
+    case "$dest" in
+      /etc/sudoers.d/*) chmod 0440 "$PKG$dest" ;;
+    esac
+  done < <(dpkg -L "$SRC_PKG")
+fi
+
+# Render Wave Hunter radar icon over any packaged PNG icon
+python3 - <<'PY'
 import glob, os
 from PIL import Image, ImageDraw
-root = os.path.expanduser('~/wave-hunter-build/pkg/usr/share')
+root = os.path.expanduser('~/wave-hunter-build/pkg')
 for p in glob.glob(os.path.join(root, '**', '*.png'), recursive=True):
     try:
         sz = Image.open(p).size
@@ -57,11 +85,8 @@ for p in glob.glob(os.path.join(root, '**', '*.png'), recursive=True):
     d.ellipse((cx+r//4, cy-r//2, cx+r//4+6, cy-r//2+6), fill=(255, 186, 48, 255))
     out.save(p)
 PY
-  echo "APPLaunch files:"
-  find "$PKG/usr/share" -type f
-fi
 
-# DEBIAN control file (cleanly replaces kali-arsenal-cp0)
+# DEBIAN control file
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: wave-hunter
 Version: ${VERSION}
@@ -76,9 +101,15 @@ Recommends: nmap, arp-scan, bluez, avahi-utils, alsa-utils, rtl-433, libnfc-bin,
 Description: Wave Hunter — Passive multi-sensor RF spectrum analyzer, Quartermaster parallel scanner, zoomable category/BioRadar & signal origin finder
 EOF
 
-# Build, install & restart M5 APPLaunch
-dpkg-deb --root-owner-group --build "$PKG" "$HOME/wave-hunter_${VERSION}_arm64.deb"
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$HOME/wave-hunter_${VERSION}_arm64.deb"
+# Build .deb & inspect contents
+DEB="$HOME/wave-hunter_${VERSION}_arm64.deb"
+dpkg-deb --root-owner-group --build "$PKG" "$DEB"
+echo "--- Package Contents ---"
+dpkg-deb -c "$DEB"
+echo "------------------------"
+
+# Install (interactive TTY for sudo password) & restart APPLaunch
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$DEB"
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 systemctl --user restart APPLaunch.service || sudo systemctl restart APPLaunch.service || true
 echo "=== WAVE HUNTER v${VERSION} INSTALLED & READY ==="
