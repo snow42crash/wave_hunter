@@ -1,5 +1,5 @@
-﻿#!/usr/bin/env python3
-"""Wave Hunter — Core hardware, sensors, display, units (m/ft) & utilities."""
+#!/usr/bin/env python3
+"""Wave Hunter v2.0 — Core sensors, short/hold Keypad, ESP32-C5 reader, units (m/ft) & display."""
 import collections, gc, glob, json, math, mmap, os, re, select
 import shutil, socket, struct, subprocess, threading, time, wave
 import evdev
@@ -32,8 +32,7 @@ RADAR_RANGES_FT = [10.0, 20.0, 35.0, 50.0, 100.0, 200.0]
 
 def radar_max_meters(zoom_idx, use_feet=False):
     if use_feet:
-        ft = RADAR_RANGES_FT[zoom_idx % len(RADAR_RANGES_FT)]
-        return ft / M_TO_FT
+        return RADAR_RANGES_FT[zoom_idx % len(RADAR_RANGES_FT)] / M_TO_FT
     return RADAR_RANGES_M[zoom_idx % len(RADAR_RANGES_M)]
 
 def fmt_dist(dist_m, use_feet=False, signed=False, decimals=1):
@@ -64,6 +63,19 @@ def _build_lut():
         lut[i] = (r, g, b)
     return lut
 THERMAL_LUT = _build_lut()
+
+def _build_density_lut():
+    """ESP32-C5 style phosphor persistence LUT (black -> deep blue -> cyan -> green -> yellow -> orange)."""
+    lut = np.zeros((256, 3), dtype=np.uint8)
+    for i in range(1, 256):
+        v = i / 255.0
+        if v < 0.25: t = v/0.25; r, g, b = 0, int(40+120*t), int(110+145*t)
+        elif v < 0.55: t = (v-0.25)/0.30; r, g, b = int(10+30*t), int(160+95*t), int(255-180*t)
+        elif v < 0.82: t = (v-0.55)/0.27; r, g, b = int(40+215*t), int(255-20*t), int(75-65*t)
+        else: t = (v-0.82)/0.18; r, g, b = 255, int(235-135*t), int(10+20*t)
+        lut[i] = (r, g, b)
+    return lut
+DENSITY_LUT = _build_density_lut()
 
 def rssi_to_dist(dbm, tx_power=-45.0, n=2.7):
     if dbm is None or dbm >= -5 or dbm <= -110: return None
@@ -127,7 +139,6 @@ def draw_loading_screen(fb, title, sub="", pct=None):
     d.rounded_rectangle((bx, 106, bx + max(8, int(bw * (pct if pct is not None else 0.55))), 114), radius=3, fill=C_CYAN)
     fb.present(img)
 
-# ==================== ZERO-FORK /proc/net/wireless RSSI READER ====================
 def read_wireless_rssi():
     out = {}
     try:
@@ -144,13 +155,129 @@ def read_wireless_rssi():
         pass
     return out
 
+# ==================== ESP32-C5 USB SPECTRUM READER + DEMO GENERATOR ====================
+class ESP32C5Spectrum:
+    """Reads raw 2.4/5 GHz RF sweeps from an ESP32-C5 USB board or generates realistic Demo sweeps."""
+    def __init__(self, dev=""):
+        self.dev = dev
+        self.running = False
+        self.connected = False
+        self.demo_mode = False
+        self.band = "2.4"
+        self._lock = threading.Lock()
+        self._bins_24 = None
+        self._bins_5  = None
+        self._last_rx = 0.0
+        self._t0 = time.monotonic()
+
+    def start(self, dev=None):
+        if dev is not None: self.dev = dev
+        if self.running or not self.dev or not os.path.exists(self.dev): return
+        self.running = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def stop(self):
+        self.running = False
+        self.connected = False
+
+    def _loop(self):
+        try:
+            run_cmd(["stty", "-F", self.dev, "921600", "raw", "-echo"], timeout=2)
+        except Exception:
+            pass
+        while self.running:
+            try:
+                with open(self.dev, "r", errors="ignore") as f:
+                    self.connected = True
+                    while self.running:
+                        ln = f.readline().strip()
+                        if not ln:
+                            time.sleep(0.02); continue
+                        vals = self._parse_line(ln)
+                        if vals is not None and len(vals) >= 16:
+                            arr = np.asarray(vals, dtype=np.float32)
+                            with self._lock:
+                                if self.band == "5": self._bins_5 = arr
+                                else: self._bins_24 = arr
+                                self._last_rx = time.monotonic()
+            except Exception:
+                self.connected = False
+                time.sleep(1.5)
+
+    def _parse_line(self, ln):
+        if ln.startswith("{"):
+            try:
+                j = json.loads(ln)
+                for k in ("bins", "rssi", "dbm", "spectrum", "data"):
+                    if isinstance(j.get(k), list) and len(j[k]) >= 16:
+                        if j.get("band") in ("5", 5, "5G"): self.band = "5"
+                        elif j.get("band") in ("2.4", 2.4, "2.4G"): self.band = "2.4"
+                        return [float(x) for x in j[k]]
+            except Exception:
+                return None
+        parts = re.findall(r"-?\d+(?:\.\d+)?", ln)
+        if len(parts) >= 20:
+            nums = [float(x) for x in parts]
+            if nums[0] in (2400.0, 2402.0, 2.4): nums = nums[1:]
+            return [max(-100.0, min(-15.0, v if v < 0 else (v - 96.0))) for v in nums]
+        return None
+
+    def get_sweep(self, band, n_bins=160):
+        """Return (bins_dbm_array, is_live_hw) or (None, False) if no hardware and demo off."""
+        if not self.demo_mode:
+            with self._lock:
+                fresh = (time.monotonic() - self._last_rx) < 2.5
+                src = self._bins_5 if band == "5" else self._bins_24
+                if fresh and src is not None and len(src) >= 16:
+                    xp = np.linspace(0.0, 1.0, len(src))
+                    xq = np.linspace(0.0, 1.0, n_bins)
+                    return np.interp(xq, xp, src).astype(np.float32), True
+            return None, False
+
+        # Realistic Demo Mode matching ESP32-C5 Spectrum views (2.4 & 5 GHz)
+        t = time.monotonic() - self._t0
+        rng = np.random.default_rng(int(t * 25) & 0xFFFFFFFF)
+        noise = -93.0 + rng.normal(0.0, 1.3, size=n_bins).astype(np.float32)
+
+        def _mask_20(center_mhz, lo_mhz, hi_mhz, peak_dbm):
+            freqs = np.linspace(lo_mhz, hi_mhz, n_bins, dtype=np.float32)
+            df = np.abs(freqs - center_mhz)
+            shape = np.where(df <= 8.5, 1.0, np.where(df <= 11.5, 1.0 - (df - 8.5) / 3.0, 0.0))
+            ripple = rng.normal(0.0, 1.6, size=n_bins).astype(np.float32)
+            return -95.0 + shape * (peak_dbm + 95.0 + ripple)
+
+        if band == "5":
+            lo, hi = 5150.0, 5885.0
+            out = noise.copy()
+            # Busy Ch 36 (5180), moderate Ch 44 (5220), heavy Ch 149 (5745), quiet mid-band
+            for cf, pk, duty in ((5180.0, -54.0, 0.78), (5220.0, -64.0, 0.45), (5745.0, -48.0, 0.88), (5785.0, -68.0, 0.30)):
+                if (math.sin(t * (2.1 + cf * 0.001)) * 0.5 + 0.5) < duty:
+                    out = np.maximum(out, _mask_20(cf, lo, hi, pk))
+            return np.clip(out, -96.0, -25.0), False
+
+        # 2.4 GHz (2402-2482 MHz): Ch 1 moderate, Ch 6 hammered by cheap camera/video sender, Ch 11 quiet!
+        lo, hi = 2402.0, 2482.0
+        out = noise.copy()
+        # Channel 6 continuous heavy interference + Wi-Fi (~85-90% busy)
+        out = np.maximum(out, _mask_20(2437.0, lo, hi, -51.0 + 3.0 * math.sin(t * 3.7)))
+        # Channel 1 intermittent AP (~60% busy)
+        if math.sin(t * 1.9) > -0.25:
+            out = np.maximum(out, _mask_20(2412.0, lo, hi, -59.0 + 2.5 * math.cos(t * 2.3)))
+        # Channel 3/4 occasional BLE/overlap burst
+        if math.sin(t * 4.3) > 0.25:
+            out = np.maximum(out, _mask_20(2424.0, lo, hi, -67.0))
+        # Channel 11 quietest (~4% busy: tiny sporadic beacons)
+        if (int(t * 10) % 23) == 0:
+            out = np.maximum(out, _mask_20(2462.0, lo, hi, -74.0))
+        return np.clip(out, -96.0, -25.0), False
+
 # ==================== 3D TILT-COMPENSATED BMI270 + BMM150 COMPASS ====================
 class CompassSensor:
     """Persistent-FD 3D vector compass supporting BACK-AIM (upright) & FLAT/FLOOR postures."""
     def __init__(self):
         self.mag_dir = self.acc_dir = None
         self.has_hw = False
-        self.posture = "back"       # "back" (camera/rear faces target) or "flat" (held flat/down)
+        self.posture = "back"
         self.heading = self.pitch = 0.0
         self._raw_heading = self._raw_pitch = 0.0
         self.forward_offset = 0.0
@@ -278,7 +405,6 @@ class CompassSensor:
 
 # ==================== FAST RAW YUV420 IMX219 CAMERA STREAM ====================
 class CameraStream:
-    """Zero-JPEG raw 160x96 YUV420 @ 15 FPS -> vectorized NumPy RGB (real-time on CM0)."""
     CW, CH = 160, 96
     Y_LEN = 160 * 96
     UV_LEN = 80 * 48
@@ -437,7 +563,7 @@ class GPSReader:
             else:
                 time.sleep(2.0)
 
-# ==================== HARDWARE PROBE, FRAMEBUFFER & KEYPAD ====================
+# ==================== HARDWARE PROBE, FRAMEBUFFER & SHORT/HOLD KEYPAD ====================
 class HardwareProbe:
     def __init__(self):
         self.caps = {}
@@ -446,6 +572,7 @@ class HardwareProbe:
     def refresh(self):
         c = {"wifi":False,"wifi_24":False,"wifi_5":False,"wifi_6":False,"monitor":False,
              "ble":False,"gps":False,"lora":False,"subghz":False,"nfc":False,"ir":False,"imu":False,
+             "esp32c5":False,"c5_dev":"",
              "cam":bool(shutil.which("rpicam-vid") and os.path.exists("/dev/video0")),
              "wifi_ifaces":[],"iface_bands":{},"gps_dev":"","lora_dev":"","sdr_dev":"","nfc_dev":"","ir_dev":""}
         phy_map, cur_phy = {}, ""
@@ -476,10 +603,15 @@ class HardwareProbe:
         if any(k in lsusb for k in ("0bda:2838","0bda:2832","rtl283","1d50:6089","hackrf","1d50:605b","airspy")): c["subghz"], c["sdr_dev"] = True, "USB SDR"
         if any(k in lsusb for k in ("1546:","u-blox","gnss","gps")): c["gps"], c["gps_dev"] = True, "USB GPS"
         if any(k in lsusb for k in ("9ac4:4b8f","proxmark","072f:","pn532","pn533","04e6:")): c["nfc"], c["nfc_dev"] = True, "USB NFC"
+        has_espressif = ("303a:" in lsusb)
         if any(k in lsusb for k in ("239a:","303a:","2886:","rak","heltec","meshtastic","10c4:ea60","1a86:7523")):
             for tty in sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*")):
-                if self._peek_nmea(tty): c["gps"], c["gps_dev"] = True, tty
-                elif not c["lora"]: c["lora"], c["lora_dev"] = True, tty
+                if self._peek_nmea(tty):
+                    c["gps"], c["gps_dev"] = True, tty
+                elif has_espressif and not c["esp32c5"]:
+                    c["esp32c5"], c["c5_dev"] = True, tty
+                elif not c["lora"]:
+                    c["lora"], c["lora_dev"] = True, tty
         if not c["gps"]:
             try:
                 with socket.create_connection(("127.0.0.1",2947), timeout=0.25): c["gps"], c["gps_dev"] = True, "gpsd:2947"
@@ -570,8 +702,20 @@ class Framebuffer:
         except Exception: pass
 
 class Keypad:
+    """Short-press (val=1), nav repeat (val=2), and 0.45s Hold (val=3) detector with instant text_mode."""
+    HOLD_SEC = 0.45
+    HOLD_KEYS = {
+        ecodes.KEY_0, ecodes.KEY_1, ecodes.KEY_2, ecodes.KEY_3, ecodes.KEY_4,
+        ecodes.KEY_5, ecodes.KEY_6, ecodes.KEY_7, ecodes.KEY_8, ecodes.KEY_9,
+        ecodes.KEY_ENTER, ecodes.KEY_KPENTER, ecodes.KEY_SPACE,
+        ecodes.KEY_ESC, ecodes.KEY_Q, ecodes.KEY_E, ecodes.KEY_A, ecodes.KEY_SLASH,
+    }
+    HOLD_REPEAT_KEYS = {ecodes.KEY_Q, ecodes.KEY_E}
+
     def __init__(self):
         self.devices = []
+        self.text_mode = False
+        self._down = {}  # code -> [press_ts, hold_fired]
         for p in evdev.list_devices():
             try:
                 dev = evdev.InputDevice(p)
@@ -588,14 +732,45 @@ class Keypad:
                     for _ in d.read(): pass
                 except BlockingIOError: pass
 
+    def clear_pending(self):
+        self._down.clear()
+
     def poll(self, timeout=0.05):
-        if not self.devices: time.sleep(timeout); return []
+        if not self.devices:
+            time.sleep(timeout); return []
+        wait_t = min(timeout, 0.035) if self._down else timeout
         evts = []
-        for d in select.select(self.devices, [], [], timeout)[0]:
+        ready = select.select(self.devices, [], [], wait_t)[0]
+        now = time.monotonic()
+
+        for d in ready:
             try:
                 for ev in d.read():
-                    if ev.type == ecodes.EV_KEY and ev.value in (1, 2): evts.append((ev.code, ev.value))
-            except (BlockingIOError, OSError): pass
+                    if ev.type != ecodes.EV_KEY: continue
+                    code, val = ev.code, ev.value
+                    if self.text_mode or code not in self.HOLD_KEYS:
+                        if val in (1, 2): evts.append((code, val))
+                        elif val == 0 and code in self._down: self._down.pop(code, None)
+                        continue
+                    if val == 1:
+                        self._down[code] = [now, False]
+                    elif val == 2:
+                        st = self._down.get(code)
+                        if st and st[1] and code in self.HOLD_REPEAT_KEYS:
+                            evts.append((code, 3))
+                    elif val == 0:
+                        st = self._down.pop(code, None)
+                        if st is not None and not st[1]:
+                            evts.append((code, 1))
+            except (BlockingIOError, OSError):
+                pass
+
+        # Fire HOLD (val=3) immediately once 0.45s elapses without waiting for release
+        now = time.monotonic()
+        for code, st in list(self._down.items()):
+            if not st[1] and (now - st[0]) >= self.HOLD_SEC:
+                st[1] = True
+                evts.append((code, 3))
         return evts
 
     def close(self):
