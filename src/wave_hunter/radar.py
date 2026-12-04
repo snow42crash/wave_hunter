@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave Hunter v1.1 — Zoomable Multi-Layer Radar (BioRadar + FLAGGED + Category Layers + HUD Cam + Self-Ignore)."""
+"""Wave Hunter v2.0 — SnitchZero Polar Sweep, Chunky Offline Map Overlay, M314, HUD+Cam & BioRadar."""
 import collections, hashlib, math, shutil, subprocess, threading, time
 import numpy as np
 from evdev import ecodes
@@ -12,11 +12,12 @@ from scanners import run_cmd, get_default_net
 from core import (
     W, H, C_BG, C_BAR, C_CARD, C_CARD_SEL, C_BORDER, C_CYAN, C_GREEN, C_AMBER, C_RED,
     C_PURPLE, C_TEAL, C_PINK, C_ORANGE, C_ALIEN_BG, C_ALIEN_GRID, C_ALIEN_HI, C_TEXT, C_MUTED,
-    F_XS, F_XS_B, F_SM, F_SM_B, F_MD, F_MD_B, F_XL_B, F_MONO,
+    F_XS, F_XS_B, F_SM, F_SM_B, F_MD, F_MD_B, F_LG_B, F_XL_B, F_MONO,
     RADAR_RANGES_M, radar_max_meters, fmt_dist, fmt_range_label,
     rssi_to_dist, deg_to_cardinal, angle_diff, gps_dist_bearing,
     read_wireless_rssi, CameraStream, GPSReader, get_link_info, set_iface_mode, play_tone,
 )
+from maps import MAP_ZOOM_TIERS, OfflineMapEngine, cardioid_bearing, trilaterate_gps
 
 class BioAnchor:
     """Multi-window persistent RF anchor for living presence detection & vitals FFT."""
@@ -45,15 +46,14 @@ class BioAnchor:
         self.streak = 0
         self.active_since = None
 
-    def add_gps_sample(self, lat, lon, dbm):
+    def add_gps_sample(self, lat, lon, dbm, dist_m=4.0):
         if self.gps_pts:
             d, _ = gps_dist_bearing(self.gps_pts[-1][0], self.gps_pts[-1][1], lat, lon)
-            if d < 1.2: return
-        w = max(0.05, 10.0 ** ((float(dbm) + 95.0) / 22.0))
-        self.gps_pts.append((lat, lon, w))
-        if len(self.gps_pts) >= 3:
-            tw = sum(p[2] for p in self.gps_pts)
-            self.gps_est = (sum(p[0]*p[2] for p in self.gps_pts)/tw, sum(p[1]*p[2] for p in self.gps_pts)/tw)
+            if d < 1.4: return
+        self.gps_pts.append((lat, lon, float(dbm), max(0.5, float(dist_m))))
+        tri = trilaterate_gps(list(self.gps_pts))
+        if tri is not None:
+            self.gps_est = (tri[0], tri[1])
 
     def push(self, dbm, now, hdg=None, self_moving=False):
         v = float(dbm)
@@ -118,12 +118,15 @@ class BioAnchor:
             self.hr_bpm = int(round(hf[hi] * 60.0)) if self.hr_snr >= 2.5 else None
 
 class WaveRadar:
-    """Unified Radar: BioRadar, FLAGGED-only, Category Layers, Zoom (m/ft), HUD Cam & Isolation."""
+    """SnitchZero Polar Sweep, Chunky Offline Map Overlay, M314, HUD+Cam & BioRadar."""
+    VIEW_NAMES = ("POLAR", "MAP", "M314", "HUD")
+
     def __init__(self, app):
         self.app = app
-        self.view = 0               # 0=M314, 1=TOP, 2=HUD (with K camera toggle)
-        self.layer_idx = 0          # Index into RADAR_LAYERS
-        self.zoom_idx = 3           # Default 15m / 50ft
+        self.view = 0               # 0=POLAR, 1=MAP, 2=M314, 3=HUD (with Hold-1/K cam toggle)
+        self.layer_idx = 2          # Default ALL (main.py sets FLAGGED/BIO/Category as needed)
+        self.zoom_idx = 3           # Radar range default 15m / 50ft
+        self.map_zoom_idx = 2       # Map zoom default 0.6 mi / 1 km
         self.hud_cam = False
         self.cal_mode = False
         self.ble_confirm = True
@@ -140,16 +143,22 @@ class WaveRadar:
             self.app.ignored_bio = set()
 
         self.cam = CameraStream()
-        self.gps = GPSReader(app.hw.caps.get("gps_dev", ""))
-        self._orient_idx = 0
+        self.map_engine = getattr(app, "map_engine", None) or OfflineMapEngine()
+        if getattr(app, "gps", None) is not None:
+            self.gps = app.gps
+            self._owns_gps = False
+        else:
+            self.gps = GPSReader(app.hw.caps.get("gps_dev", ""))
+            self._owns_gps = True
 
+        self._orient_idx = 0
         self.running = False
         self.wake = threading.Event()
         self._lock = threading.RLock()
         self.trackers = {}
         self.contacts = []
         self.samples = collections.deque(maxlen=128)
-        self.status = "CALIBRATING"
+        self.status = "SCANNING"
         self.pulse = self.angle = 0.0
         self.cal_pct = 0
         self.last_ping = 0.0
@@ -180,9 +189,10 @@ class WaveRadar:
     def start(self):
         with self._lock:
             self.trackers.clear(); self.contacts = []; self.samples.clear()
-        self.status, self.cal_pct = "CALIBRATING", 0
+        self.status = "CALIBRATING" if self.layer_code == "BIO" else f"{self.layer_code}: SCAN"
+        self.cal_pct = 0
         self.running = True; self.wake.clear()
-        if self.app.hw.caps.get("gps"):
+        if self._owns_gps and self.app.hw.caps.get("gps"):
             self.gps.start(self.app.hw.caps.get("gps_dev", ""))
             self.app.store.gps_provider = lambda: (self.gps.fix, self.gps.lat, self.gps.lon)
         if getattr(self.app, "scan_mgr", None):
@@ -195,12 +205,13 @@ class WaveRadar:
         if getattr(self.app, "scan_mgr", None):
             self.app.scan_mgr.on_radiotap_cb = None
         self.cam.stop()
-        self.gps.stop()
+        if self._owns_gps:
+            self.gps.stop()
         with self._lock:
             self.trackers.clear(); self.contacts = []; self.samples.clear()
 
     def _sync_cam(self):
-        if self.view == 2 and self.hud_cam and self.running:
+        if self.view == 3 and self.hud_cam and self.running:
             self.cam.start()
         else:
             self.cam.stop()
@@ -222,7 +233,7 @@ class WaveRadar:
                 self.trackers[mac] = tr
             tr.push(dbm, now, hdg, moving)
             if self.gps.fix:
-                tr.add_gps_sample(self.gps.lat, self.gps.lon, dbm)
+                tr.add_gps_sample(self.gps.lat, self.gps.lon, dbm, rssi_to_dist(dbm) or 6.0)
 
     def _target_keys(self):
         tgts = getattr(self.app, "global_targets", []) or []
@@ -266,6 +277,8 @@ class WaveRadar:
         devs = self.app.store.snapshot(max_age=max_age)
         contacts = []
         rf_b = self.app.rf_bearings
+        sec_idx = int(((hdg + 5.0) % 360.0) // 10.0) % 36
+
         for d in devs:
             if d.get("ignored") or now < d.get("snooze_until", 0.0):
                 continue
@@ -279,13 +292,29 @@ class WaveRadar:
             dbm = d.get("dbm")
             if dbm is None: continue
 
+            txp = -52.0 if d.get("type") == "BLE" else -45.0
+            n_exp = 2.5 if d.get("type") == "BLE" else 2.7
+            raw_d = max(0.4, min(120.0, rssi_to_dist(dbm, tx_power=txp, n=n_exp) or 8.0))
+
+            # Track 360-deg body-shielded cardioid sectors + outdoor walk-path GPS trilateration
             st = rf_b.get(mac)
             if st is None:
                 init_b = (hdg + ((hash(mac) % 90) - 45)) % 360.0
-                st = {"bearing": init_b, "peak_dbm": dbm, "last_dbm": dbm, "gps_pts": collections.deque(maxlen=24), "gps_est": None}
+                st = {
+                    "bearing": init_b, "peak_dbm": dbm, "last_dbm": dbm,
+                    "sectors": {sec_idx: float(dbm)}, "card_conf": 0.0,
+                    "gps_pts": collections.deque(maxlen=28), "gps_est": None, "gps_err": None,
+                }
                 rf_b[mac] = st
             else:
-                if dbm >= st["peak_dbm"] - 1 and not self.app.compass.is_moving:
+                secs = st.setdefault("sectors", {})
+                prev_s = secs.get(sec_idx)
+                secs[sec_idx] = float(dbm) if prev_s is None else (0.55 * float(dbm) + 0.45 * prev_s)
+                c_deg, c_conf = cardioid_bearing(secs)
+                st["card_conf"] = c_conf
+                if c_deg is not None and c_conf >= 0.18:
+                    st["bearing"] = c_deg
+                elif dbm >= st["peak_dbm"] - 1 and not self.app.compass.is_moving:
                     st["peak_dbm"] = max(st["peak_dbm"], dbm)
                     st["bearing"] = (st["bearing"] + angle_diff(hdg, st["bearing"]) * 0.35) % 360.0
                 elif dbm > st["last_dbm"] + 1:
@@ -293,23 +322,33 @@ class WaveRadar:
                 st["last_dbm"] = dbm
 
             gps_tri = False
+            est_lat = est_lon = gps_err = None
             if self.gps.fix:
-                if not st["gps_pts"] or gps_dist_bearing(st["gps_pts"][-1][0], st["gps_pts"][-1][1], self.gps.lat, self.gps.lon)[0] >= 1.2:
-                    w = max(0.05, 10.0 ** ((float(dbm) + 95.0) / 22.0))
-                    st["gps_pts"].append((self.gps.lat, self.gps.lon, w))
-                    if len(st["gps_pts"]) >= 3:
-                        tw = sum(p[2] for p in st["gps_pts"])
-                        st["gps_est"] = (sum(p[0]*p[2] for p in st["gps_pts"])/tw, sum(p[1]*p[2] for p in st["gps_pts"])/tw)
-            if self.gps.fix and st["gps_est"] is not None:
-                gd, gbrg = gps_dist_bearing(self.gps.lat, self.gps.lon, st["gps_est"][0], st["gps_est"][1])
-                est_d = max(0.4, min(150.0, round(gd, 1)))
+                pts = st.setdefault("gps_pts", collections.deque(maxlen=28))
+                if not pts or gps_dist_bearing(pts[-1][0], pts[-1][1], self.gps.lat, self.gps.lon)[0] >= 1.5:
+                    pts.append((self.gps.lat, self.gps.lon, float(dbm), raw_d))
+                    tri = trilaterate_gps(list(pts))
+                    if tri is not None:
+                        st["gps_est"] = (tri[0], tri[1])
+                        st["gps_err"] = tri[2]
+
+            if self.gps.fix and st.get("gps_est") is not None:
+                est_lat, est_lon = st["gps_est"]
+                gps_err = st.get("gps_err")
+                gd, gbrg = gps_dist_bearing(self.gps.lat, self.gps.lon, est_lat, est_lon)
+                est_d = max(0.4, min(200.0, round(gd, 1)))
                 brg = gbrg
                 gps_tri = True
             else:
-                txp = -52.0 if d.get("type") == "BLE" else -45.0
-                n_exp = 2.5 if d.get("type") == "BLE" else 2.7
-                est_d = max(0.4, min(120.0, rssi_to_dist(dbm, tx_power=txp, n=n_exp) or 8.0))
-                brg = st["bearing"]
+                # Check if user manually GPS-tagged this target in Vault
+                prof = self.app.profiles.get(mac, {})
+                if self.gps.fix and prof.get("gps_lat") is not None and prof.get("gps_lon") is not None:
+                    est_lat, est_lon = float(prof["gps_lat"]), float(prof["gps_lon"])
+                    gd, gbrg = gps_dist_bearing(self.gps.lat, self.gps.lon, est_lat, est_lon)
+                    est_d, brg, gps_tri = round(gd, 1), gbrg, True
+                else:
+                    est_d = raw_d
+                    brg = st["bearing"]
 
             elev = round(est_d * math.sin(math.radians(pitch)), 1)
             cat = d.get("category") or d.get("cls") or d.get("type", "RF")
@@ -323,7 +362,9 @@ class WaveRadar:
                 "dist": est_d, "bearing": brg, "elev_m": elev, "dbm": dbm,
                 "freq": d.get("freq", 2412.0), "band": d.get("band", "2.4"), "chan": d.get("chan", 0),
                 "type": d.get("type", "WIFI"), "vendor": d.get("vendor", ""), "ip": d.get("ip", ""),
-                "conf": conf, "conf_pct": d.get("conf_pct", 0), "evidence": ev, "gps_tri": gps_tri,
+                "conf": conf, "conf_pct": d.get("conf_pct", 0), "evidence": ev,
+                "gps_tri": gps_tri, "est_lat": est_lat, "est_lon": est_lon, "gps_err": gps_err,
+                "card_conf": st.get("card_conf", 0.0), "sectors": dict(st.get("sectors", {})),
                 "score": 0.0, "disp_db": 0.0, "bt_devs": [], "bt_conf": d.get("type") == "BLE",
                 "cam_conf": False, "breath": None, "hr": None, "links": 1,
                 "bio_pct": d.get("conf_pct") or (95 if conf == "HIGH" else (70 if conf == "MED" else 45)),
@@ -379,7 +420,7 @@ class WaveRadar:
                                 tr = BioAnchor(k, f"{tag}:{ssid}", (hdg + (0 if tag=="R1" else 28)) % 360.0, src=tag)
                                 self.trackers[k] = tr
                             tr.push(wr[ifn], now, hdg, self_moving)
-                            if self.gps.fix: tr.add_gps_sample(self.gps.lat, self.gps.lon, wr[ifn])
+                            if self.gps.fix: tr.add_gps_sample(self.gps.lat, self.gps.lon, wr[ifn], 4.5)
 
                     for k in [k for k, v in self.trackers.items() if now - v.last_seen > 12.0]:
                         del self.trackers[k]
@@ -393,7 +434,7 @@ class WaveRadar:
                         vis = self._visible_contacts()
                         self.status = (f"ISO LOCK ({len(vis)})" if (isolated and tkeys) else
                                        f"{layer}: {len(vis)} FOUND" if vis else
-                                       ("0 FLAGGED (4=Flg)" if layer == "FLAGGED" else f"{layer}: SCANNING"))
+                                       ("0 FLAGGED (2=All)" if layer == "FLAGGED" else f"{layer}: SCANNING"))
                         if self.audio and vis and not self_moving:
                             cl = min(c["dist"] for c in vis)
                             if now - self.last_ping >= max(0.22, min(1.35, cl / 12.0)):
@@ -422,7 +463,7 @@ class WaveRadar:
                                 "dist": rssi_to_dist(bd["dbm"], tx_power=-52.0, n=2.5) or 5.0,
                             })
 
-                cam_active = (self.view == 2 and self.hud_cam and self.cam.motion_score >= 0.22 and not self_moving)
+                cam_active = (self.view == 3 and self.hud_cam and self.cam.motion_score >= 0.22 and not self_moving)
                 cam_motion_deg = (hdg + self.cam.motion_x * 31.0) % 360.0
                 run_fft = (now - last_vitals >= 0.35)
                 if run_fft: last_vitals = now
@@ -430,8 +471,10 @@ class WaveRadar:
                 contacts = []
                 for tr in confirmed:
                     if run_fft: tr.analyze_vitals()
+                    est_lat = est_lon = None
                     if self.gps.fix and tr.gps_est is not None:
-                        gd, gbrg = gps_dist_bearing(self.gps.lat, self.gps.lon, tr.gps_est[0], tr.gps_est[1])
+                        est_lat, est_lon = tr.gps_est
+                        gd, gbrg = gps_dist_bearing(self.gps.lat, self.gps.lon, est_lat, est_lon)
                         est_d, brg, gps_tri = max(0.5, min(30.0, round(gd, 1))), gbrg, True
                     else:
                         ap_d = rssi_to_dist(tr.last_dbm, tx_power=-40.0, n=2.6) or 4.5
@@ -468,6 +511,8 @@ class WaveRadar:
                             "score": tr.score, "disp_db": round(tr.disp_db, 1), "moving": tr.score >= 3.5,
                             "bt_devs": matched_bt, "bt_conf": bool(matched_bt),
                             "cam_conf": cam_match, "gps_tri": gps_tri,
+                            "est_lat": est_lat, "est_lon": est_lon, "gps_err": None,
+                            "card_conf": 0.0, "sectors": {},
                             "breath": tr.breath_bpm, "hr": tr.hr_bpm, "links": 1,
                             "bio_pct": bio_pct, "bio_lbl": bio_lbl,
                         })
@@ -500,7 +545,7 @@ class WaveRadar:
     def _aim_cue(self, sel):
         if not sel: return "CLEAR", C_MUTED, "● LVL"
         df = angle_diff(sel["bearing"], self.app.compass.heading)
-        aim = "LOCKED" if abs(df) <= 12 else (f"< L{int(abs(df))}" if df < 0 else f"R{int(abs(df))} >")
+        aim = "LOCKED" if abs(df) <= 12 else (f"< L{int(abs(df))}°" if df < 0 else f"R{int(abs(df))}° >")
         acol = C_GREEN if abs(df) <= 12 else C_AMBER
         ev = sel["elev_m"]
         elev = "● LVL" if abs(ev) < 0.3 else (f"▲ {fmt_dist(ev, self.app.use_feet, signed=True)}" if ev > 0 else f"▼ {fmt_dist(ev, self.app.use_feet, signed=True)}")
@@ -515,6 +560,205 @@ class WaveRadar:
 
     def _posture_tag(self):
         return "BACK" if self.app.compass.posture == "back" else "FLAT"
+
+    def _draw_polar_snitch(self, d, vis, sel):
+        """SnitchZero-styled crisp polar sweep radar with cardioid wedge & clean telemetry."""
+        d.rectangle((0, 20, W, H - 18), fill=(5, 11, 15))
+        full = not self.show_panel
+        cx, cy, rad = (160 if full else 68), 86, (58 if full else 55)
+        hdg = self.app.compass.heading
+        max_m = radar_max_meters(self.zoom_idx, self.app.use_feet)
+        rng_lbl = fmt_range_label(self.zoom_idx, self.app.use_feet)
+
+        # Concentric SnitchZero-style emerald rings
+        d.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(6, 17, 19), outline=(28, 108, 86), width=2)
+        for frac in (0.33, 0.66):
+            rr = int(rad * frac)
+            d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=(18, 72, 62), width=1)
+        d.line((cx - rad, cy, cx + rad, cy), fill=(15, 52, 48))
+        d.line((cx, cy - rad, cx, cy + rad), fill=(15, 52, 48))
+
+        # Compass cardinal ring + top aim marker
+        d.polygon([(cx, cy - rad - 4), (cx - 4, cy - rad + 2), (cx + 4, cy - rad + 2)], fill=C_AMBER)
+        for lbl, deg, col in (("N", 0, C_RED), ("E", 90, C_MUTED), ("S", 180, C_MUTED), ("W", 270, C_MUTED)):
+            r = math.radians(deg - hdg - 90.0)
+            d.text((cx + int((rad + 6) * math.cos(r)) - 3, cy + int((rad + 6) * math.sin(r)) - 5), lbl, fill=col, font=F_XS_B)
+
+        # Cardioid directional wedge + recorded sweep dots for the selected contact
+        if sel and sel.get("sectors"):
+            for sec, sdbm in sel["sectors"].items():
+                rel = math.radians(angle_diff(sec * 10.0, hdg) - 90.0)
+                nm = max(0.0, min(1.0, (sdbm + 95.0) / 55.0))
+                rp = int((1.0 - nm * 0.82) * (rad - 5))
+                px, py = cx + int(rp * math.cos(rel)), cy + int(rp * math.sin(rel))
+                d.ellipse((px - 1, py - 1, px + 1, py + 1), fill=C_TEAL if nm < 0.6 else C_GREEN)
+            df = angle_diff(sel["bearing"], hdg)
+            ang = math.radians(df - 90.0)
+            half_w = math.radians(max(12.0, 26.0 - sel.get("card_conf", 0.0) * 14.0))
+            p1 = (cx + int((rad - 3) * math.cos(ang - half_w)), cy + int((rad - 3) * math.sin(ang - half_w)))
+            p2 = (cx + int((rad - 3) * math.cos(ang + half_w)), cy + int((rad - 3) * math.sin(ang + half_w)))
+            d.polygon([(cx, cy), p1, p2], fill=(38, 44, 18))
+            d.line((cx, cy, cx + int((rad - 4) * math.cos(ang)), cy + int((rad - 4) * math.sin(ang))), fill=C_AMBER, width=2)
+        else:
+            sa = math.radians(self.angle - 90.0)
+            d.line((cx, cy, cx + int(rad * math.cos(sa)), cy + int(rad * math.sin(sa))), fill=(36, 190, 140), width=2)
+
+        # Plot blips
+        for c in vis:
+            r = math.radians(c["bearing"] - hdg - 90.0)
+            oob = c["dist"] > max_m
+            rp = max(6, int(min(1.0, c["dist"] / max(0.5, max_m)) * (rad - 6)))
+            px, py = cx + int(rp * math.cos(r)), cy + int(rp * math.sin(r))
+            if self.focus_id and c["id"] != self.focus_id:
+                d.ellipse((px - 2, py - 2, px + 2, py + 2), outline=(28, 68, 72), width=1); continue
+            col = self._blip_color(c)
+            if sel and c["id"] == sel["id"]:
+                d.ellipse((px - 7, py - 7, px + 7, py + 7), outline=C_AMBER, width=2)
+            if c.get("flagged"):
+                d.ellipse((px - 6, py - 6, px + 6, py + 6), outline=C_RED, width=1)
+            if oob: d.ellipse((px - 4, py - 4, px + 4, py + 4), outline=col, width=2)
+            else: d.ellipse((px - 4, py - 4, px + 4, py + 4), fill=col)
+
+        d.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=C_AMBER)
+
+        if self.show_panel:
+            rx = 132
+            aim, acol, elev = self._aim_cue(sel)
+            if sel:
+                pband, prng, pcol = proximity_band(sel["dist"], self.app.use_feet)
+                cat = sel.get("category") or sel["sig"]
+                ccol = self._blip_color(sel)
+                d.rounded_rectangle((rx, 23, rx + 42, 34), radius=2, fill=ccol)
+                d.text((rx + 3, 24), cat[:6], fill=C_BG, font=F_XS_B)
+                d.text((rx + 46, 24), sel["name"][:18], fill=C_TEXT, font=F_XS_B)
+                d.text((rx, 38), f"{pband}  {fmt_dist(sel['dist'], self.app.use_feet)}", fill=pcol, font=F_MD_B)
+
+                # 10-dot SnitchZero signal meter
+                lit = int(max(0.0, min(1.0, (sel["dbm"] + 95.0) / 55.0)) * 10)
+                for i in range(10):
+                    dx = rx + i * 9
+                    dc = (C_RED if i >= 8 else (C_AMBER if i >= 5 else C_GREEN)) if i < lit else (24, 34, 46)
+                    d.ellipse((dx, 55, dx + 6, 61), fill=dc)
+                d.text((rx + 94, 53), f"{sel['dbm']}dB", fill=C_TEXT, font=F_XS_B)
+
+                df = angle_diff(sel["bearing"], hdg)
+                turn_s = ("● ON TARGET" if abs(df) <= 12 else f"Turn {int(abs(df))}° {'left' if df < 0 else 'right'}")
+                d.text((rx, 68), turn_s, fill=acol, font=F_SM_B)
+                loc_tag = f"GPS ±{sel['gps_err']}m" if (sel.get("gps_tri") and sel.get("gps_err")) else ("GPS LOCK" if sel.get("gps_tri") else f"SWEEP {int(sel.get('card_conf',0)*100)}%")
+                d.text((rx, 83), f"{loc_tag}  {elev}", fill=C_CYAN, font=F_XS_B)
+                ev_s = (sel["evidence"][0] if sel["evidence"] else (sel["vendor"] or sel["mac"][-11:]))
+                d.text((rx, 97), ev_s[:28], fill=C_MUTED, font=F_MONO)
+            else:
+                d.text((rx, 30), self.status[:22], fill=C_CYAN, font=F_MD_B)
+                d.text((rx, 49), f"Layer: {self.layer_name[:20]}", fill=C_MUTED, font=F_SM)
+                d.text((rx, 66), "Hold on chest & turn slowly", fill=C_AMBER, font=F_XS_B)
+                d.text((rx, 81), "2=Flag/All   3=Zoom   7=GPS", fill=C_MUTED, font=F_XS)
+
+            # Bottom compact status pill
+            d.rounded_rectangle((rx, 114, W - 5, 146), radius=4, fill=(10, 18, 26), outline=C_BORDER)
+            d.text((rx + 5, 117), f"HDG:{int(hdg):03d}{deg_to_cardinal(hdg)} RNG:{rng_lbl} {self._posture_tag()}", fill=C_TEXT, font=F_XS_B)
+            gps_s = f"GPS:{self.gps.sats}s" if self.gps.fix else "GPS:NO FIX"
+            d.text((rx + 5, 131), f"{gps_s}  VIS:{len(vis)}  0:Ign", fill=C_GREEN if self.gps.fix else C_MUTED, font=F_XS)
+
+    def _map_center(self):
+        if self.gps.fix:
+            return self.gps.lat, self.gps.lon, True
+        if self.map_engine.has_cache():
+            return float(self.map_engine.meta["center_lat"]), float(self.map_engine.meta["center_lon"]), False
+        for p in self.app.profiles.values():
+            if p.get("gps_lat") is not None and p.get("gps_lon") is not None:
+                return float(p["gps_lat"]), float(p["gps_lon"]), False
+        return 42.1946, -122.7095, False
+
+    def _draw_map_overlay(self, img, d, vis, sel):
+        """Chunky local offline map with live radar rings, heading cone & GPS-tagged Vault pins."""
+        full = not self.show_panel
+        mw = W if full else 218
+        mh = 132
+        lat, lon, live_gps = self._map_center()
+        hdg = self.app.compass.heading
+
+        map_im, z_lbl, mpp, has_tiles, project = self.map_engine.render_view(
+            lat, lon, self.map_zoom_idx, mw, mh, use_feet=self.app.use_feet
+        )
+        img.paste(map_im, (0, 20))
+
+        cx, cy = mw // 2, 20 + mh // 2
+
+        # Overlay subtle radar rings & heading cone directly on the map
+        for rr in (20, 42, 60):
+            d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=(22, 92, 96), width=1)
+        a_l = math.radians(hdg - 22.0 - 90.0)
+        a_r = math.radians(hdg + 22.0 - 90.0)
+        a_c = math.radians(hdg - 90.0)
+        d.line((cx, cy, cx + int(56 * math.cos(a_l)), cy + int(56 * math.sin(a_l))), fill=(44, 175, 160), width=1)
+        d.line((cx, cy, cx + int(56 * math.cos(a_r)), cy + int(56 * math.sin(a_r))), fill=(44, 175, 160), width=1)
+        d.line((cx, cy, cx + int(58 * math.cos(a_c)), cy + int(58 * math.sin(a_c))), fill=C_AMBER, width=2)
+
+        # Plot permanently GPS-tagged Vault pins (amber/red diamonds)
+        pinned_shown = 0
+        for k, prof in self.app.profiles.items():
+            if prof.get("gps_lat") is None or prof.get("gps_lon") is None: continue
+            if self.layer_code == "FLAGGED" and k.upper() not in self.app.flagged: continue
+            px, py = project(prof["gps_lat"], prof["gps_lon"])
+            py += 20
+            if 4 <= px < mw - 4 and 24 <= py < 20 + mh - 4:
+                pinned_shown += 1
+                col = C_RED if k.upper() in self.app.flagged else C_AMBER
+                d.polygon([(px, py - 5), (px + 5, py), (px, py + 5), (px - 5, py)], fill=col, outline=C_TEXT)
+                d.text((px + 6, py - 5), (prof.get("name") or k)[:8], fill=col, font=F_XS_B)
+
+        # Plot live radar contacts (trilaterated GPS coords or bearing+dist from user)
+        for c in vis:
+            if c.get("est_lat") is not None and c.get("est_lon") is not None:
+                px, py = project(c["est_lat"], c["est_lon"])
+                py += 20
+            else:
+                rad_b = math.radians(c["bearing"] - 90.0)
+                px_off = max(8.0, min(58.0, c["dist"] / max(0.35, mpp)))
+                px = cx + int(px_off * math.cos(rad_b))
+                py = cy + int(px_off * math.sin(rad_b))
+            if not (3 <= px < mw - 3 and 23 <= py < 20 + mh - 3): continue
+            col = self._blip_color(c)
+            if sel and c["id"] == sel["id"]:
+                d.ellipse((px - 7, py - 7, px + 7, py + 7), outline=C_AMBER, width=2)
+            d.ellipse((px - 3, py - 3, px + 3, py + 3), fill=col)
+
+        # User position dot at center
+        d.ellipse((cx - 4, cy - 4, cx + 4, cy + 4), fill=C_CYAN, outline=C_TEXT)
+
+        # Top-left map zoom badge + area cache prompt if needed
+        d.rectangle((2, 22, 62, 33), fill=(8, 14, 20))
+        d.text((5, 23), f"ZM:{z_lbl}", fill=C_CYAN, font=F_XS_B)
+        outside = (live_gps and self.map_engine.is_outside_cache(lat, lon))
+        if self.map_engine.downloading:
+            d.rectangle((2, 137, mw - 2, 149), fill=(18, 36, 48))
+            d.text((5, 138), self.map_engine.dl_status[:28], fill=C_AMBER, font=F_XS_B)
+        elif not has_tiles or outside:
+            msg = "NEW AREA — HOLD 7 TO LOAD" if outside else "NO MAP CACHE — HOLD 7"
+            d.rectangle((2, 137, mw - 2, 149), fill=(42, 22, 12))
+            d.text((5, 138), msg[:28], fill=C_AMBER, font=F_XS_B)
+
+        if self.show_panel:
+            rx = mw + 2
+            d.rectangle((mw, 20, W, H - 18), fill=(8, 13, 20))
+            d.line((mw, 20, mw, H - 18), fill=C_BORDER)
+            d.text((rx + 3, 23), "GPS FIX" if live_gps else "NO GPS FIX", fill=C_GREEN if live_gps else C_AMBER, font=F_XS_B)
+            d.text((rx + 3, 34), f"{lat:.4f}", fill=C_TEXT, font=F_MONO)
+            d.text((rx + 3, 44), f"{lon:.4f}", fill=C_TEXT, font=F_MONO)
+            d.line((rx + 2, 56, W - 4, 56), fill=C_BORDER)
+            if sel:
+                d.text((rx + 3, 59), sel["name"][:14], fill=C_AMBER, font=F_XS_B)
+                d.text((rx + 3, 71), f"{fmt_dist(sel['dist'], self.app.use_feet)} {sel['dbm']}dB", fill=C_CYAN, font=F_XS_B)
+                d.text((rx + 3, 83), "TRILAT GPS" if sel.get("gps_tri") else f"BRG {int(sel['bearing']):03d}°", fill=C_GREEN if sel.get("gps_tri") else C_MUTED, font=F_XS_B)
+            else:
+                d.text((rx + 3, 62), f"Layer: {self.layer_code}", fill=self.layer_color, font=F_XS_B)
+                d.text((rx + 3, 75), f"Pins: {pinned_shown}", fill=C_AMBER, font=F_XS_B)
+            d.line((rx + 2, 98, W - 4, 98), fill=C_BORDER)
+            d.text((rx + 3, 102), "7: Tag GPS Pin", fill=C_GREEN, font=F_XS_B)
+            d.text((rx + 3, 114), "7h: Cache 10mi", fill=C_AMBER, font=F_XS)
+            d.text((rx + 3, 126), "3: Map Zoom", fill=C_CYAN, font=F_XS)
+            d.text((rx + 3, 138), f"HDG {int(hdg):03d}{deg_to_cardinal(hdg)}", fill=C_MUTED, font=F_XS)
 
     def _draw_aliens(self, d, vis, sel):
         d.rectangle((0,20,W,H-18), fill=C_ALIEN_BG)
@@ -553,8 +797,7 @@ class WaveRadar:
             if self.focus_id and c["id"] != self.focus_id:
                 d.ellipse((px-3,py-3,px+3,py+3), outline=(22,74,78), width=1); continue
             col = self._blip_color(c)
-            if oob:
-                d.ellipse((px-5,py-5,px+5,py+5), outline=col, width=2)
+            if oob: d.ellipse((px-5,py-5,px+5,py+5), outline=col, width=2)
             else:
                 d.ellipse((px-8,py-8,px+8,py+8), outline=(36,160,150), width=1)
                 d.ellipse((px-4,py-4,px+4,py+4), fill=col)
@@ -586,51 +829,7 @@ class WaveRadar:
                 d.text((rx+5, 102), f"BR:{(sel['breath'] if sel else None) or '--'} BPM", fill=C_GREEN, font=F_XS_B)
                 d.text((rx+5, 114), f"HR:{(sel['hr'] if sel else None) or '--'} EST", fill=C_PINK if (sel and sel['hr']) else C_MUTED, font=F_XS)
             iso_s = "ISO" if getattr(self.app, "isolated", False) else ("FOC" if self.focus_id else "WIDE")
-            d.text((rx+5, 130), f"{iso_s} 9:Ign W/N", fill=C_CYAN, font=F_XS_B)
-
-    def _draw_top(self, d, vis, sel):
-        full = not self.show_panel
-        cx, cy, rad = (160 if full else 68), 86, (56 if full else 48)
-        hdg = self.app.compass.heading
-        max_m = radar_max_meters(self.zoom_idx, self.app.use_feet)
-        rng_lbl = fmt_range_label(self.zoom_idx, self.app.use_feet)
-
-        d.ellipse((cx-rad,cy-rad,cx+rad,cy+rad), fill=(8,16,20), outline=C_TEAL, width=1)
-        for rr in (rad//3, (rad*2)//3): d.ellipse((cx-rr,cy-rr,cx+rr,cy+rr), outline=(22,54,62), width=1)
-        d.line((cx-rad,cy,cx+rad,cy), fill=(18,44,52)); d.line((cx,cy-rad,cx,cy+rad), fill=(18,44,52))
-        d.polygon([(cx,cy-rad-4),(cx-4,cy-rad+2),(cx+4,cy-rad+2)], fill=C_AMBER)
-        for lbl, deg, col in (("N",0,C_RED),("E",90,C_MUTED),("S",180,C_MUTED),("W",270,C_MUTED)):
-            r = math.radians(deg - hdg - 90.0)
-            d.text((cx+int((rad+6)*math.cos(r))-3, cy+int((rad+6)*math.sin(r))-5), lbl, fill=col, font=F_XS_B)
-        sa = math.radians(self.angle - 90.0); d.line((cx,cy,cx+int(rad*math.cos(sa)),cy+int(rad*math.sin(sa))), fill=C_GREEN, width=2)
-
-        for c in vis:
-            r = math.radians(c["bearing"] - hdg - 90.0)
-            oob = c["dist"] > max_m
-            rp = int(min(1.0, c["dist"] / max(0.5, max_m)) * (rad - 6))
-            px, py = cx + int(rp*math.cos(r)), cy + int(rp*math.sin(r))
-            if self.focus_id and c["id"] != self.focus_id:
-                d.ellipse((px-3,py-3,px+3,py+3), outline=(24,62,68), width=1); continue
-            if sel and c["id"] == sel["id"]: d.ellipse((px-7,py-7,px+7,py+7), outline=C_AMBER, width=2)
-            col = self._blip_color(c)
-            if oob: d.ellipse((px-4,py-4,px+4,py+4), outline=col, width=2)
-            else: d.ellipse((px-4,py-4,px+4,py+4), fill=col)
-
-        if self.show_panel:
-            rx = 132; aim, acol, elev = self._aim_cue(sel)
-            d.rounded_rectangle((rx,23,W-6,41), radius=4, fill=C_CARD, outline=acol)
-            d.text((rx+6,26), f"{self.status[:14]} {rng_lbl}", fill=acol, font=F_XS_B)
-            d.text((rx+2,45), f"{int(hdg):03d}{deg_to_cardinal(hdg)} {self._posture_tag()} {elev}", fill=C_MUTED, font=F_XS_B)
-            if sel:
-                d.text((rx+2,59), f"{sel['name'][:12]} {fmt_dist(sel['dist'], self.app.use_feet)}", fill=C_AMBER, font=F_SM_B)
-                d.text((rx+2,73), f"{sel['sig']} {sel['dbm']}dB {aim}" if sel["kind"]=="RF" else f"BR:{sel['breath'] or '--'} HR:{sel['hr'] or '--'} BIO:{sel['bio_pct']}%", fill=C_GREEN, font=F_XS_B)
-            else:
-                d.text((rx+2,64), f"Layer: {self.layer_name[:18]}", fill=C_MUTED, font=F_XS_B)
-            wx1, wy1, wx2, wy2 = rx, 96, W-6, H-21; d.rounded_rectangle((wx1,wy1,wx2,wy2), radius=3, fill=(7,10,16), outline=C_BORDER)
-            vals = list(self.samples)[-48:]
-            if len(vals) >= 2:
-                mn, sp = min(vals), max(2.0, max(vals)-min(vals))
-                d.line([(wx1+3+int((wx2-wx1-6)*i/max(1,len(vals)-1)), wy2-3-int(((v-mn)/sp)*(wy2-wy1-6))) for i, v in enumerate(vals)], fill=C_PURPLE, width=2)
+            d.text((rx+5, 130), f"{iso_s} 0:Ign 3:Zm", fill=C_CYAN, font=F_XS_B)
 
     def _draw_hud(self, img, d, vis, sel):
         hdg, pitch = self.app.compass.heading, self.app.compass.pitch
@@ -703,10 +902,10 @@ class WaveRadar:
             if sel:
                 d.text((6, 141), f"{sel['name'][:14]} {sel['sig']} {fmt_dist(sel['dist'], self.app.use_feet)} {sel['dbm']}dB", fill=C_GREEN, font=F_XS_B)
             else:
-                d.text((6, 141), f"{self.status} (K=Cam  2=Layer  W/N=Zoom)", fill=C_MUTED, font=F_XS)
+                d.text((6, 141), f"{self.status} (1h=Cam  2=Flg/All  3=Zm)", fill=C_MUTED, font=F_XS)
 
     def render(self, img, d):
-        vw = ["M314","TOP","HUD+CAM" if self.hud_cam else "HUD"][self.view]
+        vw = "HUD+CAM" if (self.view == 3 and self.hud_cam) else self.VIEW_NAMES[self.view]
         pill_txt = f"ISO:{self.layer_code}" if getattr(self.app, "isolated", False) else self.layer_code
         pill_col = C_RED if getattr(self.app, "isolated", False) else self.layer_color
         vis = self._visible_contacts()
@@ -723,7 +922,7 @@ class WaveRadar:
             d.text((22, 102), f"Raw HDG:{int(self.app.compass._raw_heading):03d} PITCH:{self.app.compass._raw_pitch:+.1f} GPS:{'3D' if self.gps.fix else 'NO'}", fill=C_GREEN, font=F_MONO)
             d.rounded_rectangle((74, 120, 246, 140), radius=5, fill=C_CYAN)
             d.text((90, 125), "ENTER: LOCK FORWARD", fill=C_BG, font=F_SM_B)
-            self.app.draw_footer(d, [("ENT","Lock0"),("O","Posture"),("H","Align"),("ESC","Cancel")])
+            self.app.draw_footer(d, [("ENT","Lock0"),("8h","Posture"),("H","Align"),("ESC","Cancel")])
             return
 
         if self.router_picker:
@@ -752,50 +951,67 @@ class WaveRadar:
                     d.text((14,83+i*13), f"- {b['name'][:12]:<12} {b['mac']} ({fmt_dist(b['dist'], self.app.use_feet)})", fill=C_MUTED, font=F_MONO)
             else:
                 d.text((14,70), f"RADIO: {sel['type']} {sel['band']} Ch:{sel['chan']} ({int(sel['freq'])}MHz)", fill=C_TEXT, font=F_MONO)
-                d.text((14,84), f"IP: {sel['ip'] or 'Not in ARP'}  GPS:{'3D' if sel['gps_tri'] else 'IMU'}", fill=C_MUTED, font=F_MONO)
-            # SnitchZero-style practical tip strip
+                gps_txt = f"{sel['est_lat']:.5f},{sel['est_lon']:.5f}" if sel.get("est_lat") else "Press 7 to tag GPS"
+                d.text((14,84), f"GPS: {gps_txt}", fill=C_GREEN if sel.get("est_lat") else C_MUTED, font=F_MONO)
             tip = get_tip(sel.get("category"))
             d.rounded_rectangle((12,114,W-12,144), radius=4, fill=(14,22,30), outline=C_BORDER)
             d.text((16,117), f"TIP: {tip[:44]}", fill=C_AMBER, font=F_XS_B)
             if len(tip) > 44: d.text((16,129), tip[44:90], fill=C_MUTED, font=F_XS)
-            self.app.draw_footer(d, [("4","Flg"),("5","Pin"),("6","Iso"),("9","Ign"),("J","Hnt"),("I","Cls")])
+            self.app.draw_footer(d, [("4","Flg"),("5","Pin"),("6","Iso"),("7","GPS"),("0","Ign"),("I","Cls")])
             return
 
-        if self.view == 2:
+        if self.view == 3:
             self._draw_hud(img, d, vis, sel)
-            self.app.draw_header(d, f"WAVE RADAR [{vw}]", pill=(pill_txt, pill_col))
-            self.app.draw_footer(d, [("2","Lay"),("3","Vw"),("4","Flg"),("5","Pin"),("6","Iso"),("K","Cam"),("9","Ign")])
+            self.app.draw_header(d, f"RADAR [{vw}]", pill=(pill_txt, pill_col))
+            self.app.draw_footer(d, [("1","Vw/Cm"),("2","Flg/Ly"),("3","Zm/U"),("4","Flg"),("6","Iso"),("7","GPS"),("9","Vlt")])
+        elif self.view == 1:
+            self._draw_map_overlay(img, d, vis, sel)
+            self.app.draw_header(d, f"RADAR [{vw}]", pill=(pill_txt, pill_col))
+            self.app.draw_footer(d, [("1","Vw"),("2","Flg/Ly"),("3","Zm/U"),("4","Flg"),("7","Tag/Ld"),("9","Vlt")])
         else:
-            self.app.draw_header(d, f"WAVE RADAR [{vw}]", pill=(pill_txt, pill_col))
-            if self.view == 0: self._draw_aliens(d, vis, sel)
-            else: self._draw_top(d, vis, sel)
-            self.app.draw_footer(d, [("2","Lay"),("3","Vw"),("4","Flg"),("5","Pin"),("6","Iso"),("9","Ign"),("J","Hnt")])
+            self.app.draw_header(d, f"RADAR [{vw}]", pill=(pill_txt, pill_col))
+            if self.view == 0: self._draw_polar_snitch(d, vis, sel)
+            else: self._draw_aliens(d, vis, sel)
+            self.app.draw_footer(d, [("1","Vw"),("2","Flg/Ly"),("3","Zm/U"),("4","Flg"),("6","Iso"),("0","Ign"),("9","Vlt")])
 
     def _contact_to_dev(self, sel):
         return {
             "type": sel.get("type", "WIFI"), "mac": sel["mac"], "ssid": sel["name"], "name": sel["name"],
             "ip": sel.get("ip", ""), "freq": sel.get("freq", 2412.0), "band": sel.get("band", "2.4"),
             "chan": sel.get("chan", 0), "sec": sel.get("kind", "RF"), "vendor": sel.get("vendor", ""),
-            "cls": sel["sig"], "dbm": sel.get("dbm", -65), "evidence": sel.get("evidence", []),
+            "category": sel.get("category", "RF"), "cls": sel["sig"], "dbm": sel.get("dbm", -65),
+            "evidence": sel.get("evidence", []),
+            "est_lat": sel.get("est_lat"), "est_lon": sel.get("est_lon"), "gps_err": sel.get("gps_err"),
         }
 
+    def _cache_current_map(self):
+        lat, lon, live = self._map_center()
+        def _job():
+            ok, msg = self.map_engine.download_area(lat, lon)
+            self.app.notify(msg, dur=3.0)
+        self.app.start_worker("Caching 10mi map area...", _job)
+
+    # ==================== UNIVERSAL SHORT / HOLD INPUT ====================
     def handle_key(self, code, val):
         up, down = code in (ecodes.KEY_UP, ecodes.KEY_F), code in (ecodes.KEY_DOWN, ecodes.KEY_X)
         left, right = code in (ecodes.KEY_LEFT, ecodes.KEY_Z), code in (ecodes.KEY_RIGHT, ecodes.KEY_C)
-        ok = code in (ecodes.KEY_ENTER, ecodes.KEY_KPENTER, ecodes.KEY_SPACE) and val == 1
+        short = (val == 1)
+        hold  = (val == 3)
+        ok_s  = code in (ecodes.KEY_ENTER, ecodes.KEY_KPENTER, ecodes.KEY_SPACE) and short
+        ok_h  = code in (ecodes.KEY_ENTER, ecodes.KEY_KPENTER, ecodes.KEY_SPACE) and hold
 
         if self.cal_mode:
-            if ok:
+            if ok_s:
                 self.app.compass.zero_forward()
                 self.cal_mode = False
                 with self._lock:
                     self.trackers.clear(); self.contacts = []; self.samples.clear()
                 self.cal_pct = 0; self.wake.set()
                 self.app.notify(f"Forward Locked ({self._posture_tag()}) + Calibrating")
-            elif val == 1 and code == ecodes.KEY_O:
+            elif (code == ecodes.KEY_8 and hold) or (code == ecodes.KEY_O and short):
                 self.app.compass.posture = "flat" if self.app.compass.posture == "back" else "back"
                 self.app.notify(f"Posture: {self._posture_tag()}-AIM")
-            elif val == 1 and code == ecodes.KEY_H:
+            elif code == ecodes.KEY_H and short:
                 self._orient_idx = (self._orient_idx + 1) % 8
                 self.app.compass.axis_rot = (self._orient_idx % 4) * 90
                 self.app.compass.invert = (self._orient_idx >= 4)
@@ -805,7 +1021,7 @@ class WaveRadar:
         if self.router_picker:
             if up and self.router_profiles: self.router_idx = (self.router_idx - 1) % len(self.router_profiles)
             elif down and self.router_profiles: self.router_idx = (self.router_idx + 1) % len(self.router_profiles)
-            elif ok and self.router_profiles:
+            elif ok_s and self.router_profiles:
                 ch = self.router_profiles[self.router_idx]; self.router_picker = False
                 self.app.start_worker(f"Connecting {ch[:13]}...", lambda: self._connect_second_router(ch))
             return
@@ -813,112 +1029,203 @@ class WaveRadar:
         vis = self._visible_contacts()
         sel = self._selected_contact(vis)
 
-        if (left or up) and val == 1 and vis:
+        if (left or up) and short and vis:
             cur_i = next((i for i, c in enumerate(vis) if c["id"] == self.selected_id), 0)
             self.selected_id = vis[(cur_i - 1) % len(vis)]["id"]; return
-        if (right or down) and val == 1 and vis:
+        if (right or down) and short and vis:
             cur_i = next((i for i, c in enumerate(vis) if c["id"] == self.selected_id), 0)
             self.selected_id = vis[(cur_i + 1) % len(vis)]["id"]; return
 
-        if val == 1 and code in (ecodes.KEY_W, ecodes.KEY_EQUAL):
-            self.zoom_idx = min(len(RADAR_RANGES_M) - 1, self.zoom_idx + 1)
-            self.app.notify(f"Radar Range: {fmt_range_label(self.zoom_idx, self.app.use_feet)}")
-        elif val == 1 and code in (ecodes.KEY_N, ecodes.KEY_MINUS):
-            self.zoom_idx = max(0, self.zoom_idx - 1)
-            self.app.notify(f"Radar Range: {fmt_range_label(self.zoom_idx, self.app.use_feet)}")
-        elif val == 1 and code == ecodes.KEY_U:
-            self.app.toggle_units()
-        elif val == 1 and code in (ecodes.KEY_2, ecodes.KEY_L):
-            self.layer_idx = (self.layer_idx + 1) % len(RADAR_LAYERS)
-            self.selected_id = None; self.wake.set()
-            self.app.notify(f"Layer: {self.layer_name}")
-        elif val == 1 and code in (ecodes.KEY_3, ecodes.KEY_V):
-            self.view = (self.view + 1) % 3
-            self._sync_cam()
-            self.app.notify(f"View: {['M314','TOP','HUD'][self.view]}")
-        elif val == 1 and code == ecodes.KEY_4:
-            if sel: self.app.toggle_flag(self._contact_to_dev(sel))
-            else: self.app.notify("Select a blip to flag")
-        elif val == 1 and code in (ecodes.KEY_5, ecodes.KEY_P) and sel:
-            self.app.save_profile({
-                "id": sel["sig"], "name": sel["name"], "mac": sel["mac"], "source": f"Radar/{self.layer_code}",
-                "dist": sel["dist"], "disp_db": sel["disp_db"], "breath": sel["breath"], "hr": sel["hr"],
-                "bt_devs": sel["bt_devs"], "type": sel.get("type", "WIFI"), "freq": sel.get("freq", 2412.0),
-                "band": sel.get("band", "2.4"), "chan": sel.get("chan", 0), "vendor": sel.get("vendor", ""),
-                "category": sel.get("category", "RF"), "evidence": sel.get("evidence", []),
-            })
-        elif (val == 1 and code == ecodes.KEY_6) or ok:
-            if getattr(self.app, "isolated", False) and val == 1 and code == ecodes.KEY_6:
-                self.app.isolated = False
-                self.app.sync_scan_targets()
+        # Q/E: Short = Cycle Radar View, Hold = Pan Compass Left/Right
+        if code == ecodes.KEY_Q:
+            if hold: self.app.compass.nudge(d_hdg=-10.0)
+            elif short:
+                self.view = (self.view - 1) % len(self.VIEW_NAMES)
+                self._sync_cam(); self.app.notify(f"View: {self.VIEW_NAMES[self.view]}")
+            return
+        if code == ecodes.KEY_E:
+            if hold: self.app.compass.nudge(d_hdg=10.0)
+            elif short:
+                self.view = (self.view + 1) % len(self.VIEW_NAMES)
+                self._sync_cam(); self.app.notify(f"View: {self.VIEW_NAMES[self.view]}")
+            return
+
+        # Hold ENTER: Jump straight to Signal Strength / Cardioid Hunt on selected target
+        if ok_h:
+            if sel and not getattr(self.app, "global_targets", None):
+                self.app.toggle_target(self._contact_to_dev(sel))
+            self.app.jump_to_hunt(hunt_view=0); return
+
+        # Key 1: Short=Cycle View (POLAR/MAP/M314/HUD), Hold=Toggle HUD Camera
+        if code == ecodes.KEY_1:
+            if hold:
+                self.hud_cam = not self.hud_cam
+                if self.hud_cam and self.view != 3: self.view = 3
+                self._sync_cam(); self.app.notify("HUD Camera ON" if self.hud_cam else "HUD Camera OFF")
+            elif short:
+                self.view = (self.view + 1) % len(self.VIEW_NAMES)
+                self._sync_cam(); self.app.notify(f"View: {self.VIEW_NAMES[self.view]}")
+            return
+
+        # Key 2: Short=Toggle FLAGGED <-> ALL (or BIO <-> FLAGGED), Hold=Cycle all RADAR_LAYERS
+        if code == ecodes.KEY_2:
+            if hold:
+                self.layer_idx = (self.layer_idx + 1) % len(RADAR_LAYERS)
+                self.selected_id = None; self.wake.set()
+                self.app.notify(f"Layer: {self.layer_name}")
+            elif short:
+                if self.layer_code == "FLAGGED": self.set_layer("ALL")
+                else: self.set_layer("FLAGGED")
+                self.app.notify(f"Scope: {self.layer_name}")
+            return
+
+        # Key 3: Short=Zoom Radar/Map, Hold=Meters/Feet
+        if code == ecodes.KEY_3:
+            if hold:
+                self.app.toggle_units()
+            elif short:
+                if self.view == 1:
+                    self.map_zoom_idx = (self.map_zoom_idx + 1) % len(MAP_ZOOM_TIERS)
+                    lbl = MAP_ZOOM_TIERS[self.map_zoom_idx][2 if self.app.use_feet else 3]
+                    self.app.notify(f"Map Zoom: {lbl}")
+                else:
+                    self.zoom_idx = (self.zoom_idx + 1) % len(RADAR_RANGES_M)
+                    self.app.notify(f"Radar Range: {fmt_range_label(self.zoom_idx, self.app.use_feet)}")
+            return
+
+        # Key 4: Short=Flag/Unflag, Hold=Jump to FLAGGED layer
+        if code == ecodes.KEY_4:
+            if hold:
+                self.app.isolated = False; self.app.sync_scan_targets()
+                self.set_layer("FLAGGED"); self.app.notify("Layer: Flagged Signals")
+            elif short:
+                if sel: self.app.toggle_flag(self._contact_to_dev(sel))
+                else: self.app.notify("Select a blip to flag")
+            return
+
+        # Key 5: Short=Pin/Save, Hold=Notes Editor
+        if code == ecodes.KEY_5:
+            if hold and sel:
+                if hasattr(self.app, "open_note_editor"): self.app.open_note_editor(self._contact_to_dev(sel))
+            elif short and sel:
+                self.app.save_profile({
+                    "id": sel["sig"], "name": sel["name"], "mac": sel["mac"], "source": f"Radar/{self.layer_code}",
+                    "dist": sel["dist"], "disp_db": sel["disp_db"], "breath": sel["breath"], "hr": sel["hr"],
+                    "bt_devs": sel["bt_devs"], "type": sel.get("type", "WIFI"), "freq": sel.get("freq", 2412.0),
+                    "band": sel.get("band", "2.4"), "chan": sel.get("chan", 0), "vendor": sel.get("vendor", ""),
+                    "category": sel.get("category", "RF"), "evidence": sel.get("evidence", []),
+                })
+            return
+
+        # Key 6 or Short Enter: Lock Target & Isolate (Hold 6 restores Wide Net)
+        if code == ecodes.KEY_6 or ok_s:
+            if code == ecodes.KEY_6 and hold:
+                self.app.isolated = False; self.app.sync_scan_targets()
                 self.app.notify("Wide Net Restored")
             elif sel:
                 self.app.toggle_target(self._contact_to_dev(sel))
             elif getattr(self.app, "global_targets", None):
-                self.app.isolated = not self.app.isolated
-                self.app.sync_scan_targets()
+                self.app.isolated = not self.app.isolated; self.app.sync_scan_targets()
                 self.app.notify("TARGET ISOLATED" if self.app.isolated else "WIDE NET")
-        elif val == 1 and code == ecodes.KEY_J:
-            if sel and not getattr(self.app, "global_targets", None):
-                self.app.toggle_target(self._contact_to_dev(sel))
-            self.app.jump_to_hunt()
-        elif val == 1 and code == ecodes.KEY_K:
+            return
+
+        # Key 7: Short=Tag GPS Coords on selected target, Hold=Cache 10mi Map (in MAP) or Calibrate Forward
+        if code == ecodes.KEY_7:
+            if hold:
+                if self.view == 1: self._cache_current_map()
+                else: self.cal_mode = True
+            elif short:
+                if sel and hasattr(self.app, "tag_gps_coords"):
+                    self.app.tag_gps_coords(self._contact_to_dev(sel), lat=sel.get("est_lat"), lon=sel.get("est_lon"))
+                else:
+                    self.app.notify("Select a blip to GPS-tag")
+            return
+
+        # Key 8: Short=Sonar Ping, Hold=Posture (BACK/FLAT)
+        if code == ecodes.KEY_8:
+            if hold:
+                self.app.compass.posture = "flat" if self.app.compass.posture == "back" else "back"
+                self.app.notify(f"Posture: {self._posture_tag()}-AIM")
+            elif short:
+                self.audio = not self.audio; self.app.notify("Sonar Ping ON" if self.audio else "Sonar Ping OFF")
+            return
+
+        # Key 0: Short=Ignore selected signal / BioRadar self-echo, Hold=Restore All Ignored
+        if code == ecodes.KEY_0:
+            if hold:
+                self.focus_id = None
+                self.app.ignored_bio.clear()
+                with self._lock:
+                    for tr in self.trackers.values(): tr.noise_mult = 1.0
+                if hasattr(self.app, "restore_ignored"): self.app.restore_ignored()
+                else: self.app.store.clear_ignored(); self.app.notify("Restored all targets")
+            elif short and sel:
+                if sel["kind"] == "BIO":
+                    self.app.ignored_bio.add(sel["id"])
+                    with self._lock:
+                        tr = self.trackers.get(sel["id"])
+                        if tr: tr.suppress_false_positive()
+                    if hasattr(self.app, "save_cfg"): self.app.save_cfg()
+                    self.app.notify(f"Ignored Bio {sel['sig']} (0h=Rst)")
+                else:
+                    if hasattr(self.app, "ignore_signal"):
+                        self.app.ignore_signal(sel["mac"], sel["name"])
+                    else:
+                        self.app.store.set_ignored(sel["mac"], True)
+                if self.focus_id == sel["id"]: self.focus_id = None
+                self.show_profile = False
+            return
+
+        # Direct letter aliases (muscle memory preserved)
+        if short and code in (ecodes.KEY_W, ecodes.KEY_EQUAL):
+            if self.view == 1:
+                self.map_zoom_idx = max(0, self.map_zoom_idx - 1)
+                self.app.notify(f"Map: {MAP_ZOOM_TIERS[self.map_zoom_idx][2 if self.app.use_feet else 3]}")
+            else:
+                self.zoom_idx = min(len(RADAR_RANGES_M) - 1, self.zoom_idx + 1)
+                self.app.notify(f"Radar Range: {fmt_range_label(self.zoom_idx, self.app.use_feet)}")
+        elif short and code in (ecodes.KEY_N, ecodes.KEY_MINUS):
+            if self.view == 1:
+                self.map_zoom_idx = min(len(MAP_ZOOM_TIERS) - 1, self.map_zoom_idx + 1)
+                self.app.notify(f"Map: {MAP_ZOOM_TIERS[self.map_zoom_idx][2 if self.app.use_feet else 3]}")
+            else:
+                self.zoom_idx = max(0, self.zoom_idx - 1)
+                self.app.notify(f"Radar Range: {fmt_range_label(self.zoom_idx, self.app.use_feet)}")
+        elif short and code == ecodes.KEY_U: self.app.toggle_units()
+        elif short and code == ecodes.KEY_L:
+            self.layer_idx = (self.layer_idx + 1) % len(RADAR_LAYERS)
+            self.selected_id = None; self.wake.set(); self.app.notify(f"Layer: {self.layer_name}")
+        elif short and code == ecodes.KEY_V:
+            self.view = (self.view + 1) % len(self.VIEW_NAMES); self._sync_cam()
+            self.app.notify(f"View: {self.VIEW_NAMES[self.view]}")
+        elif short and code == ecodes.KEY_K:
             self.hud_cam = not self.hud_cam
-            if self.hud_cam and self.view != 2: self.view = 2
-            self._sync_cam()
-            self.app.notify("HUD Camera ON" if self.hud_cam else "HUD Camera OFF")
-        elif val == 1 and code == ecodes.KEY_O:
+            if self.hud_cam and self.view != 3: self.view = 3
+            self._sync_cam(); self.app.notify("HUD Camera ON" if self.hud_cam else "HUD Camera OFF")
+        elif short and code == ecodes.KEY_R:
+            if self.view == 1: self._cache_current_map()
+            else: self.cal_mode = True
+        elif short and code == ecodes.KEY_O:
             self.app.compass.posture = "flat" if self.app.compass.posture == "back" else "back"
             self.app.notify(f"Posture: {self._posture_tag()}-AIM")
-        elif val == 1 and code == ecodes.KEY_R:
-            self.cal_mode = True
-        elif val == 1 and code == ecodes.KEY_H:
+        elif short and code == ecodes.KEY_J:
+            if sel and not getattr(self.app, "global_targets", None):
+                self.app.toggle_target(self._contact_to_dev(sel))
+            self.app.jump_to_hunt(hunt_view=0)
+        elif short and code == ecodes.KEY_I and sel: self.show_profile = not self.show_profile
+        elif short and code == ecodes.KEY_TAB: self.show_panel = not self.show_panel
+        elif short and code == ecodes.KEY_G:
+            self.audio = not self.audio; self.app.notify("Sonar Ping ON" if self.audio else "Sonar Ping OFF")
+        elif short and code == ecodes.KEY_B:
+            self.ble_confirm = not self.ble_confirm; self.app.notify("Post-Detect BT ON" if self.ble_confirm else "BT Confirm OFF")
+        elif short and code == ecodes.KEY_S:
+            self.strict_bio = not self.strict_bio; self.app.notify("Bio Filter STRICT" if self.strict_bio else "Bio Filter LOOSE")
+        elif short and code == ecodes.KEY_H:
             self._orient_idx = (self._orient_idx + 1) % 8
             self.app.compass.axis_rot = (self._orient_idx % 4) * 90
             self.app.compass.invert = (self._orient_idx >= 4)
             self.app.notify(f"Compass: {self.app.compass.axis_rot}deg {'INV' if self.app.compass.invert else 'NRM'}")
-        elif val == 1 and code in (ecodes.KEY_7, ecodes.KEY_TAB): self.show_panel = not self.show_panel
-        elif val == 1 and code == ecodes.KEY_8 and sel:
-            self.focus_id = None if self.focus_id == sel["id"] else sel["id"]
-            self.app.notify("Focus: " + sel["sig"] if self.focus_id else "Focus OFF")
-        elif val == 1 and code == ecodes.KEY_9 and sel:
-            if sel["kind"] == "BIO":
-                self.app.ignored_bio.add(sel["id"])
-                with self._lock:
-                    tr = self.trackers.get(sel["id"])
-                    if tr: tr.suppress_false_positive()
-                if hasattr(self.app, "save_cfg"): self.app.save_cfg()
-                self.app.notify(f"Ignored Bio {sel['sig']} (0=Rst)")
-            else:
-                if hasattr(self.app, "ignore_signal"):
-                    self.app.ignore_signal(sel["mac"], sel["name"])
-                else:
-                    self.app.store.set_ignored(sel["mac"], True)
-                    self.app.notify(f"Ignored {sel['name'][:12]} (0=Rst)")
-            if self.focus_id == sel["id"]: self.focus_id = None
-            self.show_profile = False
-        elif val == 1 and code == ecodes.KEY_0:
-            self.focus_id = None
-            self.app.ignored_bio.clear()
-            with self._lock:
-                for tr in self.trackers.values(): tr.noise_mult = 1.0
-            if hasattr(self.app, "restore_ignored"):
-                self.app.restore_ignored()
-            else:
-                self.app.store.clear_ignored()
-                self.app.notify("Restored all targets")
-        elif val == 1 and code == ecodes.KEY_B:
-            self.ble_confirm = not self.ble_confirm; self.app.notify("Post-Detect BT ON" if self.ble_confirm else "BT Confirm OFF")
-        elif val == 1 and code == ecodes.KEY_G:
-            self.audio = not self.audio; self.app.notify("Sonar Ping ON" if self.audio else "Sonar Ping OFF")
-        elif val == 1 and code == ecodes.KEY_S:
-            self.strict_bio = not self.strict_bio; self.app.notify("Bio Filter STRICT" if self.strict_bio else "Bio Filter LOOSE")
-        elif val == 1 and code == ecodes.KEY_I and sel:
-            self.show_profile = not self.show_profile
-        elif val == 1 and code == ecodes.KEY_T:
-            self._open_router_picker()
-        elif code == ecodes.KEY_Q: self.app.compass.nudge(d_hdg=-10.0)
-        elif code == ecodes.KEY_E: self.app.compass.nudge(d_hdg=10.0)
+        elif short and code == ecodes.KEY_T: self._open_router_picker()
         elif code == ecodes.KEY_A: self.app.compass.nudge(d_pitch=6.0)
         elif code == ecodes.KEY_D: self.app.compass.nudge(d_pitch=-6.0)
 
