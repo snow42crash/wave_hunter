@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave Hunter v1.1 — Parallel multi-radio & continuous BLE scanner with follower/place tracking."""
+"""Wave Hunter v2.0.1 — Multi-radio scanner with client-peer capture, mDNS & auto camera-port enrichment."""
 import collections, concurrent.futures, datetime, json, math, os, re, select, shutil
 import socket, struct, subprocess, threading, time
 from signatures import (
@@ -11,6 +11,7 @@ CH_5  = [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144
 CH_6  = [1,5,9,13,17,21,25,29,33,37,45,53,61,69,77,85,93,101,109,117,133,149,165,181,197]
 
 SIGHTING_LOG = "/root/captures/wave_hunter_sightings.jsonl"
+AUTO_CAM_PORTS = [554, 8554, 10280, 12306, 12308, 8000, 9000, 37777, 1400]
 
 def run_cmd(cmd, timeout=8):
     try:
@@ -62,7 +63,13 @@ def get_default_net():
     m_c = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+/\d+)", run_cmd(["ip", "-4", "-o", "addr", "show", "dev", dev], timeout=3).stdout)
     return dev, gw, (m_c.group(1) if m_c else "")
 
+def _is_unicast_mac(b6):
+    if len(b6) != 6: return False
+    if b6[0] & 0x01: return False  # Multicast/broadcast bit
+    return b6 not in (b"\x00\x00\x00\x00\x00\x00", b"\xff\xff\xff\xff\xff\xff")
+
 def parse_radiotap_80211(pkt):
+    """Extract (freq, dbm, tx_mac, ssid, is_probe, sec, remote_id, rx_peer_mac)."""
     n = len(pkt)
     if n < 32: return None
     it_len = struct.unpack_from("<H", pkt, 2)[0]
@@ -91,8 +98,12 @@ def parse_radiotap_80211(pkt):
     fc = struct.unpack_from("<H", pkt, m0)[0]
     ftype, fsub = (fc >> 2) & 0x3, (fc >> 4) & 0xF
     if ftype not in (0, 2): return None
-    mac = ":".join(f"{b:02X}" for b in pkt[m0+10:m0+16])
-    if mac in ("FF:FF:FF:FF:FF:FF", "00:00:00:00:00:00"): return None
+
+    a1 = pkt[m0+4:m0+10]
+    a2 = pkt[m0+10:m0+16]
+    if not _is_unicast_mac(a2): return None
+    mac = ":".join(f"{b:02X}" for b in a2)
+    rx_peer = ":".join(f"{b:02X}" for b in a1) if (ftype == 2 and _is_unicast_mac(a1)) else ""
 
     ssid, is_probe, sec, remote_id = "", False, "", False
     if ftype == 0:
@@ -122,8 +133,10 @@ def parse_radiotap_80211(pkt):
                 elif oui3 == b"\x00\x50\xF2" and pkt[ie_off+3] == 1 and sec in ("OPEN", "WEP"):
                     sec = "WPA"
             ie_off += elen
+    else:
+        sec = "STA"
 
-    return freq, dbm, mac, ssid, is_probe, sec, remote_id
+    return freq, dbm, mac, ssid, is_probe, sec, remote_id, rx_peer
 
 def scan_wifi_managed(iface, freq_mhz=None):
     ensure_iface_up(iface)
@@ -142,7 +155,8 @@ def scan_wifi_managed(iface, freq_mhz=None):
                 aps[cur["mac"]] = cur
             mb = re.search(r"BSS\s+([0-9a-f:]{17})", s, re.I)
             mac = mb.group(1).upper() if mb else ""
-            cur = {"type":"WIFI","mac":mac,"ssid":"<hidden>","ip":"","dbm":-90,"freq":2412,"band":"2.4","chan":1,"sec":"OPEN","vendor":oui_lookup(mac),"iface":iface,"remote_id":False}
+            vend = oui_lookup(mac)
+            cur = {"type":"WIFI","mac":mac,"ssid":f"<hidden {vend[:10]}>" if vend else "<hidden>","ip":"","dbm":-90,"freq":2412,"band":"2.4","chan":1,"sec":"OPEN","vendor":vend,"iface":iface,"remote_id":False}
         elif cur is not None:
             if s.startswith("freq:"):
                 try: cur["freq"] = int(float(s.split(":",1)[1].strip())); cur["band"], cur["chan"] = freq_to_band_chan(cur["freq"])
@@ -161,6 +175,28 @@ def scan_wifi_managed(iface, freq_mhz=None):
         aps[cur["mac"]] = cur
     return list(aps.values())
 
+def scan_mdns_map():
+    """Return {ip: 'service_name'} from local mDNS (catches HomeKit/RTSP/Eufy T8xxx/camera names)."""
+    ip_names = {}
+    if not shutil.which("avahi-browse"):
+        return ip_names
+    out = run_cmd(["timeout", "3s", "avahi-browse", "-a", "-r", "-p", "-t"], timeout=5).stdout
+    for ln in out.splitlines():
+        if not ln.startswith("="): continue
+        p = ln.split(";")
+        if len(p) >= 8:
+            svc_name = p[3].strip()
+            svc_type = p[4].strip()
+            host = p[6].strip().rstrip(".local")
+            ip = p[7].strip()
+            if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
+                lbl = svc_name or host
+                if "_rtsp" in svc_type and "rtsp" not in lbl.lower():
+                    lbl = f"{lbl} (RTSP)"
+                if ip not in ip_names or len(lbl) > len(ip_names[ip]):
+                    ip_names[ip] = lbl[:24]
+    return ip_names
+
 def do_lan_scan():
     dev, gw, _ = get_default_net()
     hosts = {}
@@ -173,24 +209,32 @@ def do_lan_scan():
             p = ln.split()
             if len(p) >= 2 and re.match(r"\d+\.\d+\.\d+\.\d+", p[0]):
                 hosts[p[0]] = p[1].upper()
-    return [
-        {"type":"LAN","mac":m,"ssid":ip,"ip":ip,"dbm":None,"freq":0,"band":"","chan":0,
-         "sec":"GW" if ip==gw else "HOST","vendor":oui_lookup(m),"iface":dev}
-        for ip, m in sorted(hosts.items(), key=lambda x: tuple(int(o) for o in x[0].split(".")))
-    ]
+    mdns = scan_mdns_map()
+    out = []
+    for ip, m in sorted(hosts.items(), key=lambda x: tuple(int(o) for o in x[0].split("."))):
+        vend = oui_lookup(m)
+        name = mdns.get(ip) or (f"{vend[:12]} ({ip.split('.')[-1]})" if vend else ip)
+        out.append({
+            "type": "LAN", "mac": m, "ssid": name, "ip": ip, "dbm": None,
+            "freq": 0, "band": "", "chan": 0, "sec": "GW" if ip == gw else "HOST",
+            "vendor": vend, "iface": dev,
+        })
+    return out
 
-def probe_device_ports(ip):
+def probe_device_ports(ip, port_list=None, timeout=0.35):
     if not ip: return [], ""
+    rows = PORT_HINTS if port_list is None else [r for r in PORT_HINTS if r[0] in port_list]
+    if not rows: return [], ""
     open_p, guess = [], ""
     def _chk(row):
         port, lbl, _ = row
         try:
-            with socket.create_connection((ip, port), timeout=0.35):
+            with socket.create_connection((ip, port), timeout=timeout):
                 return (port, lbl)
         except Exception:
             return None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(PORT_HINTS)) as ex:
-        for res in ex.map(_chk, PORT_HINTS):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(rows))) as ex:
+        for res in ex.map(_chk, rows):
             if res:
                 open_p.append(res[0])
                 if not guess: guess = res[1]
@@ -209,7 +253,7 @@ class DeviceStore:
         self._devs = {}
         self._logged_ts = {}
         self._ignored_macs = set()
-        self.gps_provider = None   # Optional callable() -> (fix, lat, lon)
+        self.gps_provider = None
         self.total_frames = 0
 
     def load_ignored(self, macs):
@@ -231,17 +275,19 @@ class DeviceStore:
             self.total_frames += 1
             cur = self._devs.get(key)
             if cur is None:
+                vend = data.get("vendor") or oui_lookup(key)
+                init_ssid = data.get("ssid") or (f"{vend[:14]} [{key[-5:]}]" if vend else key)
                 cur = {
                     "type": data.get("type", "WIFI"),
                     "mac": key,
-                    "ssid": data.get("ssid") or key,
+                    "ssid": init_ssid,
                     "ip": data.get("ip", ""),
                     "dbm": data.get("dbm"),
                     "freq": float(data.get("freq") or 2412.0),
                     "band": data.get("band", "2.4"),
                     "chan": int(data.get("chan") or 0),
                     "sec": data.get("sec", ""),
-                    "vendor": data.get("vendor") or oui_lookup(key),
+                    "vendor": vend,
                     "iface": data.get("iface", ""),
                     "ble_cids": list(data.get("ble_cids") or []),
                     "ble_uuids": list(data.get("ble_uuids") or []),
@@ -267,8 +313,11 @@ class DeviceStore:
                 cur["ts"] = now
                 cur["seen_count"] += 1
                 new_ssid = data.get("ssid", "")
-                if new_ssid and new_ssid not in ("<hidden>", "<probe>", "BLE Device", key):
-                    cur["ssid"] = new_ssid
+                if new_ssid and not new_ssid.startswith(("<hidden", "<probe", "<sta")) and new_ssid not in ("BLE Device", key):
+                    if cur["ssid"].startswith(("<hidden", "<probe", "<sta")) or cur["ssid"] in ("BLE Device", key) or re.match(r"^\d+\.\d+\.\d+\.\d+$", cur["ssid"]):
+                        cur["ssid"] = new_ssid
+                    elif data.get("type") == "WIFI" and not re.match(r"^\d+\.\d+\.\d+\.\d+$", new_ssid):
+                        cur["ssid"] = new_ssid
                 if data.get("ip"): cur["ip"] = data["ip"]
                 if data.get("dbm") is not None:
                     cur["dbm"] = int(data["dbm"])
@@ -276,7 +325,7 @@ class DeviceStore:
                 if data.get("freq"): cur["freq"] = float(data["freq"])
                 if data.get("band"): cur["band"] = data["band"]
                 if data.get("chan"): cur["chan"] = int(data["chan"])
-                if data.get("sec") and data["sec"] not in ("MON", ""): cur["sec"] = data["sec"]
+                if data.get("sec") and data["sec"] not in ("MON", "STA", ""): cur["sec"] = data["sec"]
                 if data.get("vendor") and not cur["vendor"]: cur["vendor"] = data["vendor"]
                 if data.get("remote_id"): cur["remote_id"] = True
                 if data.get("ports"):
@@ -286,7 +335,6 @@ class DeviceStore:
                     for v in (data.get(fld) or []):
                         if v not in cur[fld]: cur[fld].append(v)
 
-                # Track distinct physical places when GPS has a fix (> 80m apart)
                 if gps_fix:
                     pts = cur["_places"]
                     if not pts or all(_haversine_m(glat, glon, plat, plon) >= 80.0 for plat, plon in pts):
@@ -380,6 +428,7 @@ class ScanManager:
         self.active_band = "2.4"
         self.subg_freq = "433.92M"
         self.on_radiotap_cb = None
+        self._probed_ips = set()
         self._procs = []
         self._threads = []
 
@@ -454,13 +503,27 @@ class ScanManager:
                         except BlockingIOError: break
                         parsed = parse_radiotap_80211(pkt)
                         if not parsed: continue
-                        freq, dbm, mac, ssid, is_p, sec, rid = parsed
+                        freq, dbm, mac, ssid, is_p, sec, rid, rx_peer = parsed
                         bp, chp = freq_to_band_chan(freq)
+                        vend = oui_lookup(mac)
+                        if not ssid:
+                            if is_p: ssid = f"<probe {vend[:10]}>" if vend else "<probe>"
+                            elif sec == "STA": ssid = f"<sta {vend[:12]}>" if vend else f"<sta {mac[-5:]}>"
+                            else: ssid = f"<hidden {vend[:10]}>" if vend else "<hidden>"
                         self.store.upsert({
-                            "type": "WIFI", "mac": mac, "ssid": ssid or ("<probe>" if is_p else "<hidden>"),
+                            "type": "WIFI", "mac": mac, "ssid": ssid, "vendor": vend,
                             "dbm": dbm, "freq": freq, "band": bp, "chan": chp,
                             "sec": sec or "MON", "iface": iface, "remote_id": rid,
                         })
+                        # Also record quiet client peer MACs (without overwriting RSSI with router's dBm)
+                        if rx_peer and rx_peer != mac:
+                            pv = oui_lookup(rx_peer)
+                            if pv:
+                                self.store.upsert({
+                                    "type": "WIFI", "mac": rx_peer, "ssid": f"<sta {pv[:12]}>",
+                                    "vendor": pv, "dbm": None, "freq": freq, "band": bp,
+                                    "chan": chp, "sec": "STA", "iface": iface,
+                                })
                         if self.on_radiotap_cb:
                             try: self.on_radiotap_cb(freq, dbm, mac, ssid)
                             except Exception: pass
@@ -589,10 +652,17 @@ class ScanManager:
 
     def _lan_loop(self):
         while self.running:
-            for host in do_lan_scan():
+            hosts = do_lan_scan()
+            for host in hosts:
                 if not self.running: break
                 self.store.upsert(host)
-            for _ in range(120):
+                ip = host.get("ip", "")
+                if ip and ip not in self._probed_ips and host.get("sec") != "GW":
+                    self._probed_ips.add(ip)
+                    ports, guess = probe_device_ports(ip, port_list=AUTO_CAM_PORTS, timeout=0.22)
+                    if ports:
+                        self.store.upsert({"mac": host["mac"], "ip": ip, "ports": ports, "guess": guess})
+            for _ in range(150):
                 if not self.running: break
                 time.sleep(0.1)
 
